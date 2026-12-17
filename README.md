@@ -1,4 +1,7 @@
-# MEMORA AI
+# MEMORA AI — Collective Intelligence for AI Support
+
+An AI-powered collective intelligence platform for intelligent IT support using multi-agent AI and verified memory reuse.
+
 
 MEMORA AI is a human reviewed support platform that turns resolved support tickets into searchable, reusable organizational knowledge. Four cooperating agents classify incoming tickets, retrieve verified memories, generate a solution when needed, and decide whether a human review is required. Approved solutions become audited collective memories.
 
