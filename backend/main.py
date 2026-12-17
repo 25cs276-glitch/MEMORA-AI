@@ -1,0 +1,1729 @@
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import logging
+import math
+import os
+import re
+import threading
+import urllib.error
+import urllib.request
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+import numpy as np
+from pydantic import BaseModel, Field
+from sentence_transformers import SentenceTransformer
+from sqlalchemy import func, or_, text
+from sqlalchemy.orm import Session
+
+from agents.memory_retrieval_agent import MemoryRetrievalAgent
+from agents.orchestrator import MEMORAOrchestrator
+from agents.solution_agent import SolutionAgent
+from agents.ticket_analysis_agent import TicketAnalysisAgent
+from agents.verification_agent import VerificationAgent
+from models import (
+    AgentActivity,
+    CollectiveMemory,
+    MemoryAudit,
+    SecurityAuditLog,
+    Solution,
+    Ticket,
+    User,
+)
+from security import (
+    REVIEW_ALLOWED_ROLES,
+    ROLES,
+    TICKET_STAFF_ROLES,
+    create_access_token,
+    enforce_rate_limit,
+    get_current_user,
+    get_db,
+    hash_password,
+    log_security_event,
+    require_roles,
+    verify_password,
+)
+
+# --------------------------------------------------
+# LOGGING & CONFIGURATION
+# --------------------------------------------------
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("memora.api")
+
+DUPLICATE_PROBLEM_THRESHOLD = 0.85
+EMBEDDING_MODEL_NAME = os.getenv(
+    "EMBEDDING_MODEL",
+    "sentence-transformers/all-MiniLM-L6-v2",
+)
+EMBEDDING_CACHE_MAX = 512
+
+_embedding_model = None
+_embedding_model_lock = threading.Lock()
+_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+_embedding_cache_lock = threading.Lock()
+
+
+def get_embedding_model() -> SentenceTransformer:
+    """Lazily load and cache the SentenceTransformer model once."""
+    global _embedding_model
+    if _embedding_model is None:
+        with _embedding_model_lock:
+            if _embedding_model is None:
+                logger.info("Loading embedding model: %s", EMBEDDING_MODEL_NAME)
+                _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+                logger.info("Embedding model loaded successfully.")
+    return _embedding_model
+
+
+def generate_embedding(text_content: str) -> list[float]:
+    """Generate and LRU-cache a normalized sentence embedding."""
+    normalized = MemoryRetrievalAgent.normalize_text(text_content)
+    with _embedding_cache_lock:
+        cached = _embedding_cache.get(normalized)
+        if cached is not None:
+            _embedding_cache.move_to_end(normalized)
+            return cached
+
+    model = get_embedding_model()
+    embedding = model.encode(normalized, normalize_embeddings=True).tolist()
+
+    with _embedding_cache_lock:
+        _embedding_cache[normalized] = embedding
+        if len(_embedding_cache) > EMBEDDING_CACHE_MAX:
+            _embedding_cache.popitem(last=False)
+
+    return embedding
+
+
+def calculate_similarity(embedding1, embedding2) -> float:
+    """Compute cosine similarity safely between two normalized embedding vectors."""
+    vector1 = np.array(embedding1, dtype=np.float32)
+    vector2 = np.array(embedding2, dtype=np.float32)
+
+    if vector1.ndim != 1 or vector2.ndim != 1 or vector1.shape != vector2.shape:
+        raise ValueError("Embedding dimensions do not match.")
+
+    norm1 = float(np.linalg.norm(vector1))
+    norm2 = float(np.linalg.norm(vector2))
+    if norm1 == 0.0 or norm2 == 0.0:
+        return 0.0
+
+    score = float(np.dot(vector1, vector2) / (norm1 * norm2))
+    return max(-1.0, min(1.0, score))
+
+
+# --------------------------------------------------
+# AGENTS & ORCHESTRATOR
+# --------------------------------------------------
+
+memory_agent = MemoryRetrievalAgent(
+    generate_embedding=generate_embedding,
+    calculate_similarity=calculate_similarity,
+    threshold=0.75,
+)
+ticket_analysis_agent = TicketAnalysisAgent()
+solution_agent = SolutionAgent()
+verification_agent = VerificationAgent()
+
+orchestrator = MEMORAOrchestrator(
+    ticket_analysis_agent=ticket_analysis_agent,
+    memory_retrieval_agent=memory_agent,
+    solution_agent=solution_agent,
+    verification_agent=verification_agent,
+)
+
+
+# --------------------------------------------------
+# APP LIFESPAN & MIDDLEWARE
+# --------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warm the embedding model; schema changes are an explicit operator action."""
+    if os.getenv("MEMORA_SKIP_MODEL_WARMUP", "0") != "1":
+        def _warmup_model():
+            try:
+                get_embedding_model()
+            except Exception as exc:
+                logger.warning("Embedding model warmup deferred: %s", exc)
+
+        threading.Thread(target=_warmup_model, daemon=True).start()
+
+    yield
+
+
+_runtime_env = os.getenv("MEMORA_ENV", "development").strip().lower()
+_is_production = _runtime_env == "production"
+
+app = FastAPI(
+    title="MEMORA AI",
+    description="Collective Intelligence for AI Support",
+    version="3.0.0",
+    lifespan=lifespan,
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
+)
+
+_configured_cors_origins = os.getenv("CORS_ORIGINS")
+if _runtime_env == "production" and not _configured_cors_origins:
+    raise RuntimeError("Production requires explicit CORS_ORIGINS configuration.")
+cors_origins_raw = _configured_cors_origins or "http://localhost:5173,http://127.0.0.1:5173"
+cors_origins = [origin.strip() for origin in cors_origins_raw.split(",") if origin.strip()]
+if _runtime_env == "production":
+    if not cors_origins or "*" in cors_origins:
+        raise RuntimeError(
+            "Production requires explicit CORS_ORIGINS; wildcard origins are not allowed."
+        )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+# --------------------------------------------------
+# REQUEST SCHEMAS
+# --------------------------------------------------
+
+class TicketCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=255)
+    description: str = Field(min_length=5, max_length=5000)
+    category: str = Field(min_length=1, max_length=100)
+    priority: str | None = Field(default=None, max_length=20)
+
+
+class TicketUpdate(BaseModel):
+    status: str | None = Field(default=None, max_length=50)
+    category: str | None = Field(default=None, max_length=100)
+    priority: str | None = Field(default=None, max_length=20)
+
+
+class MemoryCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=255)
+    problem_pattern: str = Field(min_length=5, max_length=5000)
+    category: str | None = Field(default=None, max_length=100)
+    solution: str = Field(min_length=5, max_length=8000)
+    confidence: int = Field(default=80, ge=0, le=100)
+    verified: bool = False
+
+
+class TicketFeedback(BaseModel):
+    action: str = Field(min_length=1, max_length=20)
+    solution_text: str | None = Field(default=None, max_length=8000)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class UserRegister(BaseModel):
+    username: str = Field(min_length=3, max_length=80, pattern=r"^[a-zA-Z0-9_.\-]+$")
+    email: str = Field(min_length=5, max_length=150)
+    full_name: str = Field(min_length=2, max_length=150)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class UserLogin(BaseModel):
+    username: str = Field(min_length=1, max_length=150)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class AdminUserCreate(UserRegister):
+    role: str = Field(default="Regular User", max_length=40)
+
+
+class AdminUserUpdate(BaseModel):
+    role: str | None = Field(default=None, max_length=40)
+    is_active: bool | None = None
+
+
+# --------------------------------------------------
+# SHARED HELPERS
+# --------------------------------------------------
+
+def get_latest_agent_solution(db: Session, ticket_id: int):
+    activity = (
+        db.query(AgentActivity)
+        .filter(
+            AgentActivity.ticket_id == ticket_id,
+            AgentActivity.agent_name == "Solution Agent",
+        )
+        .order_by(AgentActivity.id.desc())
+        .first()
+    )
+    if not activity or not isinstance(activity.details, dict):
+        return None, None
+    return activity.details.get("solution"), activity.details
+
+
+def get_latest_solution_record(db: Session, ticket_id: int) -> Solution | None:
+    return (
+        db.query(Solution)
+        .filter(Solution.ticket_id == ticket_id)
+        .order_by(Solution.id.desc())
+        .first()
+    )
+
+
+def ensure_memory_embedding(memory: CollectiveMemory):
+    if not MemoryRetrievalAgent._is_valid_embedding(memory.embedding):
+        memory_text = MemoryRetrievalAgent.normalize_text(
+            f"{memory.title}. {memory.problem_pattern}"
+        )
+        memory.embedding = generate_embedding(memory_text)
+    return memory.embedding
+
+
+def _content_tokens(text_value: str) -> set[str]:
+    stop = {"the", "and", "for", "with", "that", "this", "not", "from", "when", "into"}
+    words = re.findall(r"[a-z0-9]{3,}", (text_value or "").lower())
+    return {w for w in words if w not in stop}
+
+
+def _is_safe_duplicate_memory(
+    ticket: Ticket,
+    memory: CollectiveMemory,
+    similarity: float,
+) -> bool:
+    """Prevent merging distinct problems that only share superficial wording."""
+    if similarity < DUPLICATE_PROBLEM_THRESHOLD:
+        return False
+
+    ticket_cat = (ticket.category or "").strip().lower()
+    mem_cat = (memory.category or "").strip().lower()
+    if (
+        ticket_cat
+        and mem_cat
+        and ticket_cat not in {"general support", "other"}
+        and mem_cat not in {"general support", "other"}
+        and ticket_cat != mem_cat
+        and similarity < 0.93
+    ):
+        return False
+
+    ticket_tokens = _content_tokens(f"{ticket.title} {ticket.description}")
+    mem_tokens = _content_tokens(f"{memory.title} {memory.problem_pattern}")
+    if ticket_tokens and mem_tokens:
+        overlap = len(ticket_tokens & mem_tokens) / max(len(ticket_tokens | mem_tokens), 1)
+        if overlap < 0.20 and similarity < 0.92:
+            return False
+
+    return True
+
+
+def _serialize_user(user: User) -> dict:
+    return {
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role,
+        "is_active": user.is_active,
+        "created_at": user.created_at,
+    }
+
+
+def _serialize_ticket(ticket: Ticket, latest_solution: Solution | None = None) -> dict:
+    return {
+        "id": ticket.id,
+        "title": ticket.title,
+        "description": ticket.description,
+        "category": ticket.category,
+        "priority": ticket.priority or "Medium",
+        "status": ticket.status,
+        "matched_memory_id": ticket.matched_memory_id,
+        "created_by": ticket.created_by,
+        "created_at": ticket.created_at,
+        "updated_at": ticket.updated_at,
+        "latest_solution": (
+            {
+                "id": latest_solution.id,
+                "solution_text": latest_solution.solution_text,
+                "source": latest_solution.source,
+                "similarity_score": latest_solution.similarity_score,
+                "generation_method": latest_solution.generation_method,
+                "verified": latest_solution.verified,
+                "review_status": latest_solution.review_status,
+                "rejection_reason": latest_solution.rejection_reason,
+                "reviewed_at": latest_solution.reviewed_at,
+            }
+            if latest_solution
+            else None
+        ),
+    }
+
+
+def _serialize_memory(memory: CollectiveMemory, similarity_score: float | None = None) -> dict:
+    payload = {
+        "id": memory.id,
+        "title": memory.title,
+        "problem_pattern": memory.problem_pattern,
+        "category": memory.category,
+        "solution": memory.solution,
+        "confidence": memory.confidence,
+        "verified": memory.verified,
+        "has_embedding": MemoryRetrievalAgent._is_valid_embedding(memory.embedding),
+        "source_ticket_id": memory.source_ticket_id,
+        "approved_by": memory.approved_by,
+        "usage_count": memory.usage_count or 0,
+        "created_at": memory.created_at,
+        "updated_at": memory.updated_at,
+    }
+    if similarity_score is not None:
+        payload["similarity_score"] = round(similarity_score, 4)
+    return payload
+
+
+def _serialize_activity(activity: AgentActivity) -> dict:
+    return {
+        "id": activity.id,
+        "ticket_id": activity.ticket_id,
+        "agent_name": activity.agent_name,
+        "action": activity.action,
+        "status": activity.status or "success",
+        "duration_ms": activity.duration_ms,
+        "error_message": activity.error_message,
+        "details": activity.details,
+        "created_at": activity.created_at,
+    }
+
+
+def _check_ollama_status() -> dict:
+    tags_url = solution_agent.ollama_url.replace("/api/generate", "/api/tags")
+    tags_url = tags_url.replace("://localhost:", "://127.0.0.1:")
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(tags_url, method="GET")
+        with opener.open(req, timeout=1.0) as resp:
+            return {"reachable": resp.status == 200, "model": solution_agent.model}
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return {"reachable": False, "model": solution_agent.model}
+
+
+# --------------------------------------------------
+# HEALTH & STATUS ENDPOINTS
+# --------------------------------------------------
+
+@app.get("/")
+def home():
+    return {
+        "project": "MEMORA AI",
+        "version": app.version,
+        "message": "Collective intelligence is online!",
+    }
+
+
+@app.get("/api/status")
+def api_status():
+    return {
+        "application": "MEMORA AI",
+        "backend": "connected",
+        "embedding_model": "all-MiniLM-L6-v2",
+        "generation_model": solution_agent.model,
+        "ollama": _check_ollama_status(),
+        "message": "MEMORA AI is ready!",
+    }
+
+
+@app.get("/health")
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {
+            "status": "healthy",
+            "backend": "running",
+            "database": "connected",
+            "project": "MEMORA AI",
+        }
+    except Exception as error:
+        logger.error("Health check error: %s", error)
+        raise HTTPException(status_code=503, detail="Database connection failed")
+
+
+# --------------------------------------------------
+# AUTHENTICATION & USER MANAGEMENT
+# --------------------------------------------------
+
+_BOOTSTRAP_LOCK_ID = 0x4D454D4F5241
+
+
+def acquire_bootstrap_lock(db: Session) -> None:
+    """Serialize first-admin initialization across PostgreSQL workers."""
+    if db.get_bind().dialect.name == "postgresql":
+        # Transaction-scoped advisory lock: a concurrent bootstrap waits, then
+        # observes the committed first user before it can pass the empty check.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": _BOOTSTRAP_LOCK_ID},
+        )
+
+@app.get("/api/auth/bootstrap-status")
+def bootstrap_status(db: Session = Depends(get_db)):
+    user_count = db.query(User).count()
+    return {"needs_bootstrap": user_count == 0}
+
+
+@app.post("/api/auth/bootstrap", status_code=status.HTTP_201_CREATED)
+def bootstrap_admin(
+    payload: UserRegister,
+    db: Session = Depends(get_db),
+    _: None = Depends(enforce_rate_limit("auth_bootstrap", max_requests=5, window_seconds=60)),
+):
+    """Create the initial Administrator account only when the users table is empty."""
+    acquire_bootstrap_lock(db)
+    if db.query(User).count() > 0:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="System is already initialized. Use login or ask an Administrator.",
+        )
+
+    admin = User(
+        username=payload.username.strip().lower(),
+        email=payload.email.strip().lower(),
+        full_name=payload.full_name.strip(),
+        password_hash=hash_password(payload.password),
+        role="Administrator",
+        is_active=True,
+    )
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+
+    log_security_event(
+        db=db,
+        action="admin_bootstrap",
+        event_status="success",
+        resource=f"user:{admin.id}",
+        user=admin,
+    )
+    token = create_access_token(admin)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(admin)}
+
+
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+def register_user(
+    payload: UserRegister,
+    db: Session = Depends(get_db),
+    _: None = Depends(enforce_rate_limit("auth_register", max_requests=10, window_seconds=60)),
+):
+    """Register a new Regular User account."""
+    username = payload.username.strip().lower()
+    email = payload.email.strip().lower()
+
+    existing = (
+        db.query(User)
+        .filter(or_(User.username == username, User.email == email))
+        .first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username or email is already registered.",
+        )
+
+    user = User(
+        username=username,
+        email=email,
+        full_name=payload.full_name.strip(),
+        password_hash=hash_password(payload.password),
+        role="Regular User",
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    log_security_event(
+        db=db,
+        action="user_registered",
+        event_status="success",
+        resource=f"user:{user.id}",
+        user=user,
+    )
+    token = create_access_token(user)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
+
+
+@app.post("/api/auth/login")
+def login_user(
+    payload: UserLogin,
+    db: Session = Depends(get_db),
+    _: None = Depends(enforce_rate_limit("auth_login", max_requests=15, window_seconds=60)),
+):
+    """Authenticate user with username or email and return a JWT token."""
+    identifier = payload.username.strip().lower()
+    user = (
+        db.query(User)
+        .filter(or_(User.username == identifier, User.email == identifier))
+        .first()
+    )
+    if not user or not verify_password(payload.password, user.password_hash):
+        log_security_event(
+            db=db,
+            action="login_failed",
+            event_status="denied",
+            resource="auth",
+            username=identifier,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
+    if not user.is_active:
+        log_security_event(
+            db=db,
+            action="login_inactive_blocked",
+            event_status="denied",
+            resource=f"user:{user.id}",
+            user=user,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is disabled.",
+        )
+
+    log_security_event(
+        db=db,
+        action="login_success",
+        event_status="success",
+        resource=f"user:{user.id}",
+        user=user,
+    )
+    token = create_access_token(user)
+    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
+
+
+@app.get("/api/auth/me")
+def get_me(current_user: User = Depends(get_current_user)):
+    return _serialize_user(current_user)
+
+
+@app.get("/api/admin/users")
+def list_users(
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_roles("Administrator")),
+):
+    users = db.query(User).order_by(User.id.asc()).all()
+    return [_serialize_user(u) for u in users]
+
+
+@app.post("/api/admin/users", status_code=status.HTTP_201_CREATED)
+def admin_create_user(
+    payload: AdminUserCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles("Administrator")),
+):
+    if payload.role not in ROLES:
+        raise HTTPException(status_code=400, detail=f"Role must be one of: {', '.join(ROLES)}")
+
+    username = payload.username.strip().lower()
+    email = payload.email.strip().lower()
+    if db.query(User).filter(or_(User.username == username, User.email == email)).first():
+        raise HTTPException(status_code=409, detail="Username or email already exists.")
+
+    new_user = User(
+        username=username,
+        email=email,
+        full_name=payload.full_name.strip(),
+        password_hash=hash_password(payload.password),
+        role=payload.role,
+        is_active=True,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+
+    log_security_event(
+        db=db,
+        action="admin_created_user",
+        event_status="success",
+        resource=f"user:{new_user.id}",
+        user=admin,
+        details={"created_username": new_user.username, "role": new_user.role},
+    )
+    return _serialize_user(new_user)
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(
+    user_id: int,
+    payload: AdminUserUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles("Administrator")),
+):
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    if target.id == admin.id and payload.is_active is False:
+        raise HTTPException(status_code=400, detail="Cannot deactivate your own account.")
+
+    if target.id == admin.id and payload.role and payload.role != "Administrator":
+        raise HTTPException(status_code=400, detail="Cannot demote your own Administrator role.")
+
+    if payload.role is not None:
+        if payload.role not in ROLES:
+            raise HTTPException(status_code=400, detail=f"Invalid role: {payload.role}")
+        target.role = payload.role
+
+    if payload.is_active is not None:
+        target.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(target)
+
+    log_security_event(
+        db=db,
+        action="admin_updated_user",
+        event_status="success",
+        resource=f"user:{target.id}",
+        user=admin,
+        details={"role": target.role, "is_active": target.is_active},
+    )
+    return _serialize_user(target)
+
+
+@app.get("/api/admin/config")
+def get_system_config(
+    _user: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
+):
+    return {
+        "embedding_model": EMBEDDING_MODEL_NAME,
+        "generation_model": solution_agent.model,
+        "ollama_url": solution_agent.ollama_url,
+        "ollama_timeout_seconds": solution_agent.timeout,
+        "ollama": _check_ollama_status(),
+        "retrieval_threshold": memory_agent.threshold,
+        "verification_threshold": 0.78,
+        "duplicate_problem_threshold": DUPLICATE_PROBLEM_THRESHOLD,
+        "roles": list(ROLES),
+    }
+
+
+@app.get("/api/admin/audit-logs")
+def get_security_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_roles("Administrator")),
+):
+    rows = (
+        db.query(SecurityAuditLog)
+        .order_by(SecurityAuditLog.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "id": row.id,
+            "user_id": row.user_id,
+            "username": row.username,
+            "action": row.action,
+            "resource": row.resource,
+            "status": row.status,
+            "details": row.details,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+# --------------------------------------------------
+# TICKET ENDPOINTS
+# --------------------------------------------------
+
+@app.post("/api/tickets")
+def create_ticket(
+    ticket: TicketCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(enforce_rate_limit("create_ticket", max_requests=30, window_seconds=60)),
+):
+    try:
+        orchestrator_result = orchestrator.process_ticket(
+            title=ticket.title.strip(),
+            description=ticket.description.strip(),
+            category=ticket.category.strip(),
+            priority=ticket.priority,
+            db=db,
+        )
+
+        analysis_result = orchestrator_result["ticket_analysis"]
+        solution_result = orchestrator_result["solution_details"]
+        verification_result = orchestrator_result["verification"]
+        matched_memory_id = orchestrator_result.get("matched_memory_id")
+
+        if (
+            verification_result["decision"] == "needs_human_review"
+            or verification_result["verified"] is False
+        ):
+            ticket_status = "needs_human_review"
+        else:
+            ticket_status = "open"
+
+        final_priority = analysis_result.get("priority", "Medium")
+        if ticket.priority and ticket.priority in {"Low", "Medium", "High", "Critical"}:
+            # Respect user's explicit priority selection while preserving analysis trace
+            final_priority = ticket.priority
+
+        new_ticket = Ticket(
+            title=ticket.title.strip(),
+            description=ticket.description.strip(),
+            category=analysis_result["category"],
+            priority=final_priority,
+            status=ticket_status,
+            matched_memory_id=matched_memory_id,
+            created_by=current_user.id,
+        )
+        db.add(new_ticket)
+        db.flush()
+
+        # Persist initial Solution record
+        is_verified_memory = verification_result["verified"] is True
+        solution_record = Solution(
+            ticket_id=new_ticket.id,
+            solution_text=orchestrator_result["suggested_solution"],
+            source=orchestrator_result["solution_source"],
+            similarity_score=orchestrator_result["similarity_score"],
+            generation_method=orchestrator_result.get("generation_method"),
+            verified=is_verified_memory,
+            review_status="approved" if is_verified_memory else "pending",
+        )
+        db.add(solution_record)
+
+        # Track collective memory reuse when verified match was recommended
+        if matched_memory_id and is_verified_memory:
+            mem = db.query(CollectiveMemory).filter(CollectiveMemory.id == matched_memory_id).first()
+            if mem:
+                mem.usage_count = (mem.usage_count or 0) + 1
+                db.add(
+                    MemoryAudit(
+                        memory_id=mem.id,
+                        ticket_id=new_ticket.id,
+                        action="reused",
+                        similarity_score=orchestrator_result["similarity_score"],
+                        actor_id=current_user.id,
+                        actor_name=current_user.username,
+                        notes="Verified memory automatically recommended for incoming ticket.",
+                    )
+                )
+
+        # Record per-agent activities + orchestrator summary
+        activity_records = [
+            AgentActivity(
+                ticket_id=new_ticket.id,
+                agent_name=run["agent_name"],
+                action=run["action"],
+                status=run["status"],
+                duration_ms=run["duration_ms"],
+                error_message=run["error_message"],
+                details=run["details"],
+            )
+            for run in orchestrator_result["agent_runs"]
+        ]
+        activity_records.append(
+            AgentActivity(
+                ticket_id=new_ticket.id,
+                agent_name="MEMORA Orchestrator",
+                action="ticket_processing_completed",
+                status="warning" if orchestrator_result["pipeline_status"] != "completed" else "success",
+                duration_ms=orchestrator_result["total_duration_ms"],
+                details={
+                    "decision": verification_result["decision"],
+                    "verified": verification_result["verified"],
+                    "memory_found": orchestrator_result["memory_found"],
+                    "pipeline_status": orchestrator_result["pipeline_status"],
+                },
+            )
+        )
+        db.add_all(activity_records)
+        db.commit()
+        db.refresh(new_ticket)
+
+        return {
+            "message": "Ticket created successfully",
+            "ticket_id": new_ticket.id,
+            "title": new_ticket.title,
+            "category": new_ticket.category,
+            "priority": new_ticket.priority,
+            "status": new_ticket.status,
+            "memory_found": orchestrator_result["memory_found"],
+            "matched_memory_id": matched_memory_id,
+            "matched_memory_title": orchestrator_result["matched_memory_title"],
+            "similarity_score": orchestrator_result["similarity_score"],
+            "suggested_solution": orchestrator_result["suggested_solution"],
+            "solution_source": orchestrator_result["solution_source"],
+            "solution_details": solution_result,
+            "ticket_analysis": analysis_result,
+            "verification": verification_result,
+            "agent_runs": [
+                {
+                    "agent_name": run["agent_name"],
+                    "action": run["action"],
+                    "status": run["status"],
+                    "duration_ms": run["duration_ms"],
+                    "error_message": run["error_message"],
+                }
+                for run in orchestrator_result["agent_runs"]
+            ],
+            "total_duration_ms": orchestrator_result["total_duration_ms"],
+        }
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        logger.exception("MEMORA AI Orchestrator Error: %s", error)
+        raise HTTPException(status_code=500, detail="Could not create ticket")
+
+
+@app.get("/api/tickets")
+def get_tickets(
+    response: Response,
+    q: str | None = None,
+    status_filter: str | None = Query(default=None, alias="status"),
+    category: str | None = None,
+    priority: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(Ticket)
+
+    if current_user.role not in TICKET_STAFF_ROLES:
+        query = query.filter(Ticket.created_by == current_user.id)
+
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        filters = [Ticket.title.ilike(term), Ticket.description.ilike(term)]
+        if q.strip().isdigit():
+            filters.append(Ticket.id == int(q.strip()))
+        query = query.filter(or_(*filters))
+
+    if status_filter and status_filter != "all":
+        query = query.filter(Ticket.status == status_filter)
+    if category and category != "all":
+        query = query.filter(Ticket.category == category)
+    if priority and priority != "all":
+        query = query.filter(Ticket.priority == priority)
+
+    total = query.count()
+    response.headers["X-Total-Count"] = str(total)
+
+    tickets = query.order_by(Ticket.id.desc()).offset(offset).limit(limit).all()
+    if not tickets:
+        return []
+
+    ticket_ids = [t.id for t in tickets]
+    solutions = (
+        db.query(Solution)
+        .filter(Solution.ticket_id.in_(ticket_ids))
+        .order_by(Solution.id.desc())
+        .all()
+    )
+    latest_by_ticket: dict[int, Solution] = {}
+    for sol in solutions:
+        if sol.ticket_id not in latest_by_ticket:
+            latest_by_ticket[sol.ticket_id] = sol
+
+    return [_serialize_ticket(t, latest_by_ticket.get(t.id)) for t in tickets]
+
+
+@app.get("/api/tickets/{ticket_id}")
+def get_ticket_detail(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if current_user.role not in TICKET_STAFF_ROLES and ticket.created_by != current_user.id:
+        raise HTTPException(status_code=403, detail="Access denied for this ticket")
+
+    latest_solution = get_latest_solution_record(db, ticket.id)
+    agent_solution_text, agent_solution_details = get_latest_agent_solution(db, ticket.id)
+
+    matched_memory = None
+    if ticket.matched_memory_id:
+        mem = (
+            db.query(CollectiveMemory)
+            .filter(CollectiveMemory.id == ticket.matched_memory_id)
+            .first()
+        )
+        if mem:
+            matched_memory = {
+                "id": mem.id,
+                "title": mem.title,
+                "category": mem.category,
+                "confidence": mem.confidence,
+                "verified": mem.verified,
+            }
+
+    activities = (
+        db.query(AgentActivity)
+        .filter(AgentActivity.ticket_id == ticket.id)
+        .order_by(AgentActivity.id.asc())
+        .all()
+    )
+
+    data = _serialize_ticket(ticket, latest_solution)
+    data["matched_memory"] = matched_memory
+    data["agent_solution_text"] = agent_solution_text
+    data["agent_solution_details"] = agent_solution_details
+    data["activities"] = [_serialize_activity(a) for a in activities]
+    return data
+
+
+@app.patch("/api/tickets/{ticket_id}")
+def update_ticket(
+    ticket_id: int,
+    payload: TicketUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    is_staff = current_user.role in TICKET_STAFF_ROLES
+    if not is_staff and ticket.created_by != current_user.id:
+        raise HTTPException(status_code=403, detail="Access denied for this ticket")
+
+    if payload.status is not None:
+        allowed_statuses = {"open", "resolved", "needs_human_review", "closed"}
+        if payload.status not in allowed_statuses:
+            raise HTTPException(status_code=400, detail="Invalid ticket status.")
+        if not is_staff and payload.status not in {"resolved", "closed"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Only support staff can set that status.",
+            )
+        # Prevent non-reviewers from resolving a ticket that has no verified solution
+        if payload.status == "resolved":
+            latest_sol = get_latest_solution_record(db, ticket.id)
+            if not latest_sol or not latest_sol.verified:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot mark ticket resolved without a verified solution.",
+                )
+        ticket.status = payload.status
+
+    if payload.category is not None:
+        if not is_staff:
+            raise HTTPException(status_code=403, detail="Only support staff can change category.")
+        ticket.category = payload.category.strip()
+
+    if payload.priority is not None:
+        if not is_staff:
+            raise HTTPException(status_code=403, detail="Only support staff can change priority.")
+        if payload.priority not in {"Low", "Medium", "High", "Critical"}:
+            raise HTTPException(status_code=400, detail="Priority must be Low, Medium, High, or Critical.")
+        ticket.priority = payload.priority
+
+    db.commit()
+    db.refresh(ticket)
+    return _serialize_ticket(ticket, get_latest_solution_record(db, ticket.id))
+
+
+@app.get("/api/tickets/{ticket_id}/activities")
+def get_ticket_activities(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if current_user.role not in TICKET_STAFF_ROLES and ticket.created_by != current_user.id:
+        raise HTTPException(status_code=403, detail="Access denied for this ticket")
+
+    activities = (
+        db.query(AgentActivity)
+        .filter(AgentActivity.ticket_id == ticket_id)
+        .order_by(AgentActivity.id.asc())
+        .all()
+    )
+    return {
+        "ticket_id": ticket_id,
+        "total_activities": len(activities),
+        "activities": [_serialize_activity(a) for a in activities],
+    }
+
+
+# --------------------------------------------------
+# COLLECTIVE MEMORY ENDPOINTS
+# --------------------------------------------------
+
+@app.post("/api/memories")
+def create_memory(
+    memory: MemoryCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
+):
+    if memory.verified and current_user.role not in REVIEW_ALLOWED_ROLES:
+        log_security_event(
+            db=db,
+            action="unauthorized_memory_verification_attempt",
+            event_status="denied",
+            resource="collective_memories",
+            user=current_user,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Reviewers or Administrators can mark a memory verified.",
+        )
+
+    try:
+        memory_text = MemoryRetrievalAgent.normalize_text(
+            f"{memory.title}. {memory.problem_pattern}"
+        )
+        memory_embedding = generate_embedding(memory_text)
+
+        new_memory = CollectiveMemory(
+            title=memory.title.strip(),
+            problem_pattern=memory.problem_pattern.strip(),
+            category=memory.category.strip() if memory.category else None,
+            solution=memory.solution.strip(),
+            confidence=memory.confidence,
+            verified=bool(memory.verified and current_user.role in REVIEW_ALLOWED_ROLES),
+            embedding=memory_embedding,
+            approved_by=current_user.id if memory.verified else None,
+        )
+        db.add(new_memory)
+        db.flush()
+
+        db.add(
+            MemoryAudit(
+                memory_id=new_memory.id,
+                action="manual_create",
+                new_solution=new_memory.solution,
+                new_confidence=new_memory.confidence,
+                actor_id=current_user.id,
+                actor_name=current_user.username,
+                notes=f"Created manually (verified={new_memory.verified}).",
+            )
+        )
+        db.commit()
+        db.refresh(new_memory)
+
+        return {
+            "message": "Collective memory saved successfully",
+            "memory_id": new_memory.id,
+            "title": new_memory.title,
+            "category": new_memory.category,
+            "verified": new_memory.verified,
+            "has_embedding": new_memory.embedding is not None,
+            "embedding_dimensions": len(memory_embedding),
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        logger.exception("Create memory error: %s", error)
+        raise HTTPException(status_code=500, detail="Could not save collective memory")
+
+
+@app.get("/api/memories")
+def get_memories(
+    response: Response,
+    verified: bool | None = None,
+    category: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    query = db.query(CollectiveMemory)
+    if verified is not None:
+        query = query.filter(CollectiveMemory.verified.is_(verified))
+    if category and category != "all":
+        query = query.filter(CollectiveMemory.category == category)
+
+    response.headers["X-Total-Count"] = str(query.count())
+    memories = (
+        query.order_by(CollectiveMemory.id.desc()).offset(offset).limit(limit).all()
+    )
+    return [_serialize_memory(m) for m in memories]
+
+
+@app.get("/api/memories/search")
+def search_memories(
+    q: str,
+    limit: int = Query(default=5, ge=1, le=20),
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    try:
+        query = MemoryRetrievalAgent.normalize_text(q)
+        if not query:
+            raise HTTPException(status_code=400, detail="Search query cannot be empty")
+        if len(query) > 1000:
+            raise HTTPException(status_code=400, detail="Search query is too long")
+
+        query_embedding = generate_embedding(query)
+        memories = (
+            db.query(CollectiveMemory)
+            .filter(CollectiveMemory.verified.is_(True))
+            .all()
+        )
+
+        results = []
+        updated = False
+        for memory in memories:
+            had_valid = MemoryRetrievalAgent._is_valid_embedding(memory.embedding)
+            memory_embedding = ensure_memory_embedding(memory)
+            if not had_valid:
+                updated = True
+
+            try:
+                similarity = calculate_similarity(query_embedding, memory_embedding)
+                if not math.isfinite(similarity):
+                    continue
+            except (ValueError, TypeError):
+                continue
+
+            results.append(_serialize_memory(memory, similarity_score=similarity))
+
+        if updated:
+            db.commit()
+
+        results.sort(key=lambda item: item["similarity_score"], reverse=True)
+        return results[:limit]
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        logger.exception("Semantic memory search error: %s", error)
+        raise HTTPException(status_code=500, detail="Semantic memory search failed")
+
+
+@app.get("/api/memories/{memory_id}")
+def get_memory_detail(
+    memory_id: int,
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    memory = db.query(CollectiveMemory).filter(CollectiveMemory.id == memory_id).first()
+    if not memory:
+        raise HTTPException(status_code=404, detail="Collective memory not found")
+
+    audits = (
+        db.query(MemoryAudit)
+        .filter(MemoryAudit.memory_id == memory_id)
+        .order_by(MemoryAudit.id.desc())
+        .all()
+    )
+
+    source_ticket = None
+    if memory.source_ticket_id:
+        t = db.query(Ticket).filter(Ticket.id == memory.source_ticket_id).first()
+        if t:
+            source_ticket = {"id": t.id, "title": t.title, "category": t.category}
+
+    payload = _serialize_memory(memory)
+    payload["source_ticket"] = source_ticket
+    payload["history"] = [
+        {
+            "id": a.id,
+            "action": a.action,
+            "ticket_id": a.ticket_id,
+            "previous_solution": a.previous_solution,
+            "new_solution": a.new_solution,
+            "previous_confidence": a.previous_confidence,
+            "new_confidence": a.new_confidence,
+            "similarity_score": a.similarity_score,
+            "actor_name": a.actor_name,
+            "notes": a.notes,
+            "created_at": a.created_at,
+        }
+        for a in audits
+    ]
+    return payload
+
+
+# --------------------------------------------------
+# HUMAN-IN-THE-LOOP REVIEW & FEEDBACK
+# --------------------------------------------------
+
+@app.post("/api/tickets/{ticket_id}/feedback")
+def submit_ticket_feedback(
+    ticket_id: int,
+    feedback: TicketFeedback,
+    db: Session = Depends(get_db),
+    reviewer: User = Depends(require_roles("Administrator", "Reviewer")),
+):
+    try:
+        ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
+        if not ticket:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        action = feedback.action.strip().lower()
+        if action not in {"accepted", "rejected"}:
+            raise HTTPException(status_code=400, detail="Action must be accepted or rejected")
+
+        if ticket.status == "resolved":
+            raise HTTPException(status_code=400, detail="This ticket is already resolved")
+
+        existing_approved = (
+            db.query(Solution)
+            .filter(
+                Solution.ticket_id == ticket.id,
+                Solution.review_status == "approved",
+                Solution.verified.is_(True),
+            )
+            .first()
+        )
+        if existing_approved and action == "accepted":
+            raise HTTPException(
+                status_code=400,
+                detail="This ticket already has an approved solution.",
+            )
+
+        now = datetime.now(timezone.utc)
+
+        if action == "accepted":
+            solution_text = feedback.solution_text.strip() if feedback.solution_text else ""
+            if not solution_text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please provide a human-reviewed solution.",
+                )
+
+            stored_solution, solution_details = get_latest_agent_solution(db, ticket_id)
+            generation_method = (
+                solution_details.get("generation_method") if solution_details else None
+            )
+
+            if (
+                stored_solution
+                and solution_text == stored_solution.strip()
+                and generation_method in {"validation_failed", "fallback", "error_fallback"}
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please provide a corrected human-reviewed solution before approval.",
+                )
+
+            new_solution = Solution(
+                ticket_id=ticket.id,
+                solution_text=solution_text,
+                source=(
+                    solution_details.get("source")
+                    if solution_details and solution_text == (stored_solution or "").strip()
+                    else "Human Investigation"
+                ),
+                generation_method="human_reviewed",
+                verified=True,
+                review_status="approved",
+                reviewed_by=reviewer.id,
+                reviewed_at=now,
+            )
+            db.add(new_solution)
+
+            problem_text = MemoryRetrievalAgent.normalize_text(
+                f"{ticket.title}. {ticket.description}"
+            )
+            problem_embedding = generate_embedding(problem_text)
+
+            memories = (
+                db.query(CollectiveMemory)
+                .filter(CollectiveMemory.verified.is_(True))
+                .all()
+            )
+
+            matched_memory = None
+            best_score = -1.0
+            for memory in memories:
+                memory_embedding = ensure_memory_embedding(memory)
+                try:
+                    problem_score = calculate_similarity(problem_embedding, memory_embedding)
+                except (ValueError, TypeError):
+                    continue
+
+                if (
+                    math.isfinite(problem_score)
+                    and _is_safe_duplicate_memory(ticket, memory, problem_score)
+                    and problem_score > best_score
+                ):
+                    best_score = problem_score
+                    matched_memory = memory
+
+            if matched_memory:
+                prev_solution = matched_memory.solution
+                prev_conf = matched_memory.confidence or 0
+                matched_memory.solution = solution_text
+                matched_memory.confidence = min(prev_conf + 5, 100)
+                if not matched_memory.category and ticket.category:
+                    matched_memory.category = ticket.category
+                matched_memory.approved_by = reviewer.id
+                memory_id = matched_memory.id
+
+                db.add(
+                    MemoryAudit(
+                        memory_id=memory_id,
+                        ticket_id=ticket.id,
+                        action="updated",
+                        previous_solution=prev_solution,
+                        new_solution=solution_text,
+                        previous_confidence=prev_conf,
+                        new_confidence=matched_memory.confidence,
+                        similarity_score=round(best_score, 4),
+                        actor_id=reviewer.id,
+                        actor_name=reviewer.username,
+                        notes="Updated existing verified memory from approved human review.",
+                    )
+                )
+                result_message = (
+                    "Existing verified memory updated with human-approved solution."
+                )
+            else:
+                new_memory = CollectiveMemory(
+                    title=ticket.title,
+                    problem_pattern=ticket.description,
+                    category=ticket.category,
+                    solution=solution_text,
+                    confidence=90,
+                    verified=True,
+                    embedding=problem_embedding,
+                    source_ticket_id=ticket.id,
+                    approved_by=reviewer.id,
+                )
+                db.add(new_memory)
+                db.flush()
+                memory_id = new_memory.id
+
+                db.add(
+                    MemoryAudit(
+                        memory_id=memory_id,
+                        ticket_id=ticket.id,
+                        action="created",
+                        new_solution=solution_text,
+                        new_confidence=90,
+                        actor_id=reviewer.id,
+                        actor_name=reviewer.username,
+                        notes=f"Created from approved ticket #{ticket.id}.",
+                    )
+                )
+                result_message = (
+                    "New verified memory created with human-approved solution."
+                )
+
+            ticket.status = "resolved"
+            ticket.matched_memory_id = memory_id
+
+            db.add(
+                AgentActivity(
+                    ticket_id=ticket.id,
+                    agent_name=f"Human Reviewer ({reviewer.username})",
+                    action="solution_accepted",
+                    status="success",
+                    details={
+                        "reviewer_id": reviewer.id,
+                        "reviewer_username": reviewer.username,
+                        "solution": solution_text,
+                        "memory_id": memory_id,
+                        "duplicate_similarity": (
+                            round(best_score, 4) if matched_memory else None
+                        ),
+                        "duplicate_threshold": DUPLICATE_PROBLEM_THRESHOLD,
+                        "result": result_message,
+                    },
+                )
+            )
+
+            db.commit()
+            db.refresh(ticket)
+
+            log_security_event(
+                db=db,
+                action="solution_approved",
+                event_status="success",
+                resource=f"ticket:{ticket.id}",
+                user=reviewer,
+                details={"memory_id": memory_id},
+            )
+
+            return {
+                "message": result_message,
+                "ticket_id": ticket.id,
+                "memory_id": memory_id,
+                "status": ticket.status,
+                "verified": True,
+                "reviewed_by": reviewer.username,
+                "duplicate_memory": matched_memory is not None,
+                "duplicate_similarity": round(best_score, 4) if matched_memory else None,
+                "saved_solution": solution_text,
+            }
+
+        # REJECT SOLUTION (never modifies CollectiveMemory)
+        reason = (
+            feedback.reason.strip()
+            if feedback.reason and feedback.reason.strip()
+            else "Human reviewer rejected the suggested solution."
+        )
+        ticket.status = "needs_human_review"
+
+        rejected_sol = Solution(
+            ticket_id=ticket.id,
+            solution_text=(feedback.solution_text or "").strip()
+            or "Rejected suggested solution.",
+            source="Human Investigation",
+            generation_method="rejected",
+            verified=False,
+            review_status="rejected",
+            rejection_reason=reason,
+            reviewed_by=reviewer.id,
+            reviewed_at=now,
+        )
+        db.add(rejected_sol)
+
+        db.add(
+            AgentActivity(
+                ticket_id=ticket.id,
+                agent_name=f"Human Reviewer ({reviewer.username})",
+                action="solution_rejected",
+                status="warning",
+                details={
+                    "reviewer_id": reviewer.id,
+                    "reviewer_username": reviewer.username,
+                    "reason": reason,
+                    "suggested_solution": feedback.solution_text,
+                    "result": "Requires human investigation",
+                },
+            )
+        )
+        db.commit()
+
+        log_security_event(
+            db=db,
+            action="solution_rejected",
+            event_status="success",
+            resource=f"ticket:{ticket.id}",
+            user=reviewer,
+            details={"reason": reason},
+        )
+
+        return {
+            "message": "Solution rejected. Ticket sent for human investigation.",
+            "ticket_id": ticket.id,
+            "status": ticket.status,
+            "verified": False,
+            "reviewed_by": reviewer.username,
+            "reason": reason,
+        }
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as error:
+        db.rollback()
+        logger.exception("Ticket feedback error: %s", error)
+        raise HTTPException(status_code=500, detail="Could not process ticket feedback")
+
+
+@app.get("/api/reviews/pending")
+def get_pending_reviews(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _reviewer: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
+):
+    tickets = (
+        db.query(Ticket)
+        .filter(Ticket.status == "needs_human_review")
+        .order_by(Ticket.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    pending = []
+    for ticket in tickets:
+        latest_sol = get_latest_solution_record(db, ticket.id)
+        agent_sol_text, agent_sol_details = get_latest_agent_solution(db, ticket.id)
+        item = _serialize_ticket(ticket, latest_sol)
+        item["suggested_solution"] = (
+            latest_sol.solution_text if latest_sol else agent_sol_text
+        )
+        item["solution_details"] = agent_sol_details
+        pending.append(item)
+    return pending
+
+
+@app.get("/api/reviews/history")
+def get_review_history(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _user: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
+):
+    rows = (
+        db.query(Solution, Ticket, User)
+        .join(Ticket, Solution.ticket_id == Ticket.id)
+        .outerjoin(User, Solution.reviewed_by == User.id)
+        .filter(Solution.review_status.in_(["approved", "rejected"]))
+        .order_by(Solution.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "solution_id": sol.id,
+            "ticket_id": ticket.id,
+            "ticket_title": ticket.title,
+            "ticket_category": ticket.category,
+            "ticket_status": ticket.status,
+            "review_status": sol.review_status,
+            "verified": sol.verified,
+            "solution_text": sol.solution_text,
+            "rejection_reason": sol.rejection_reason,
+            "reviewer_username": user.username if user else None,
+            "reviewed_at": sol.reviewed_at or sol.created_at,
+        }
+        for sol, ticket, user in rows
+    ]
+
+
+# --------------------------------------------------
+# DASHBOARD & GLOBAL ACTIVITIES
+# --------------------------------------------------
+
+@app.get("/api/dashboard/stats")
+def get_dashboard_stats(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ticket_query = db.query(Ticket)
+    if current_user.role not in TICKET_STAFF_ROLES:
+        ticket_query = ticket_query.filter(Ticket.created_by == current_user.id)
+
+    all_tickets = ticket_query.all()
+    total_tickets = len(all_tickets)
+    open_tickets = sum(1 for t in all_tickets if t.status == "open")
+    resolved_tickets = sum(1 for t in all_tickets if t.status == "resolved")
+    pending_reviews = sum(1 for t in all_tickets if t.status == "needs_human_review")
+
+    category_dist: dict[str, int] = {}
+    status_dist: dict[str, int] = {}
+    priority_dist: dict[str, int] = {}
+    for t in all_tickets:
+        cat = t.category or "Uncategorized"
+        st = t.status or "unknown"
+        pr = t.priority or "Medium"
+        category_dist[cat] = category_dist.get(cat, 0) + 1
+        status_dist[st] = status_dist.get(st, 0) + 1
+        priority_dist[pr] = priority_dist.get(pr, 0) + 1
+
+    total_memories = db.query(CollectiveMemory).count()
+    verified_memories = (
+        db.query(CollectiveMemory).filter(CollectiveMemory.verified.is_(True)).count()
+    )
+    with_embeddings = (
+        db.query(CollectiveMemory).filter(CollectiveMemory.embedding.isnot(None)).count()
+    )
+    total_reuses = (
+        db.query(func.coalesce(func.sum(CollectiveMemory.usage_count), 0)).scalar() or 0
+    )
+
+    retrieval_activities = (
+        db.query(AgentActivity)
+        .filter(AgentActivity.agent_name == "Memory Retrieval Agent")
+        .all()
+    )
+    retrieval_hits = sum(
+        1
+        for a in retrieval_activities
+        if isinstance(a.details, dict) and a.details.get("memory_found") is True
+    )
+    retrieval_total = len(retrieval_activities)
+    retrieval_hit_rate = (
+        round((retrieval_hits / retrieval_total) * 100, 1) if retrieval_total > 0 else 0.0
+    )
+
+    recent_tickets_rows = (
+        ticket_query.order_by(Ticket.id.desc()).limit(5).all()
+    )
+    activity_query = db.query(AgentActivity)
+    if current_user.role not in TICKET_STAFF_ROLES:
+        user_ticket_ids = [t.id for t in all_tickets]
+        if user_ticket_ids:
+            activity_query = activity_query.filter(AgentActivity.ticket_id.in_(user_ticket_ids))
+        else:
+            activity_query = activity_query.filter(AgentActivity.id == -1)
+
+    recent_activities = activity_query.order_by(AgentActivity.id.desc()).limit(8).all()
+
+    return {
+        "tickets": {
+            "total": total_tickets,
+            "open": open_tickets,
+            "resolved": resolved_tickets,
+            "needs_human_review": pending_reviews,
+        },
+        "memories": {
+            "total": total_memories,
+            "verified": verified_memories,
+            "unverified": total_memories - verified_memories,
+            "with_embeddings": with_embeddings,
+            "total_reuses": int(total_reuses),
+        },
+        "retrieval": {
+            "total_searches": retrieval_total,
+            "hits": retrieval_hits,
+            "hit_rate_percent": retrieval_hit_rate,
+        },
+        "distributions": {
+            "categories": category_dist,
+            "statuses": status_dist,
+            "priorities": priority_dist,
+        },
+        "recent_tickets": [_serialize_ticket(t) for t in recent_tickets_rows],
+        "recent_activities": [_serialize_activity(a) for a in recent_activities],
+    }
+
+
+@app.get("/api/activities")
+def get_all_activities(
+    agent_name: str | None = None,
+    activity_status: str | None = Query(default=None, alias="status"),
+    ticket_id: int | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(AgentActivity)
+    if current_user.role not in TICKET_STAFF_ROLES:
+        user_ticket_ids = [
+            row[0]
+            for row in db.query(Ticket.id).filter(Ticket.created_by == current_user.id).all()
+        ]
+        if not user_ticket_ids:
+            return []
+        query = query.filter(AgentActivity.ticket_id.in_(user_ticket_ids))
+
+    if agent_name and agent_name != "all":
+        query = query.filter(AgentActivity.agent_name == agent_name)
+    if activity_status and activity_status != "all":
+        query = query.filter(AgentActivity.status == activity_status)
+    if ticket_id is not None:
+        query = query.filter(AgentActivity.ticket_id == ticket_id)
+
+    rows = query.order_by(AgentActivity.id.desc()).offset(offset).limit(limit).all()
+    return [_serialize_activity(row) for row in rows]

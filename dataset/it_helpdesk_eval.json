@@ -1,0 +1,273 @@
+{
+  "metadata": {
+    "domain": "College & Organization IT Helpdesk",
+    "description": "Anonymized representative benchmark dataset for evaluating MEMORA AI classification, semantic retrieval, and verification.",
+    "limitations": "Synthetic representative dataset (10 verified memories, 24 labelled evaluation tickets). Real-world distributions vary by semester, hardware fleet, and phrasing."
+  },
+  "verified_memories": [
+    {
+      "id": 1,
+      "title": "Campus portal login fails after password reset",
+      "problem_pattern": "Student or staff resets password but portal login says invalid credentials or redirects back to sign-in.",
+      "category": "Account Access",
+      "solution": "1. Clear browser cookies and cached site data.\n2. Wait 5 minutes for SSO directory sync.\n3. Sign in via an incognito window.\n4. Escalate to Campus Identity Desk if account remains locked."
+    },
+    {
+      "id": 2,
+      "title": "Campus Wi-Fi disconnects frequently on laptop",
+      "problem_pattern": "Laptop connects to campus wireless network but drops internet connection every few minutes.",
+      "category": "Network Issue",
+      "solution": "1. Forget the campus SSID and reconnect using institutional credentials.\n2. Disable Wi-Fi power-saving mode in adapter settings.\n3. Update wireless adapter drivers.\n4. Escalate to Campus Network Operations with building/room location."
+    },
+    {
+      "id": 3,
+      "title": "Library printer paper jam and print queue stuck",
+      "problem_pattern": "Printer stops printing documents and shows paper stuck inside rear or front tray.",
+      "category": "Hardware Issue",
+      "solution": "1. Cancel pending jobs in the print queue.\n2. Power off the printer and gently remove jammed paper.\n3. Reseat the paper tray and print a test page.\n4. Escalate to Hardware Support if rollers are damaged."
+    },
+    {
+      "id": 4,
+      "title": "Laptop overheating and loud fan noise",
+      "problem_pattern": "Laptop fan spins loudly and chassis becomes hot even during simple web browsing or document editing.",
+      "category": "Hardware Issue",
+      "solution": "1. Check Task Manager for runaway background processes.\n2. Use the laptop on a hard flat surface without blocking air vents.\n3. Switch power mode from High Performance to Balanced.\n4. Escalate to IT Hardware Lab for thermal paste or fan inspection."
+    },
+    {
+      "id": 5,
+      "title": "Laptop battery drains rapidly after full charge",
+      "problem_pattern": "Battery percentage drops quickly from full charge within an hour during normal coursework.",
+      "category": "Hardware Issue",
+      "solution": "1. Review top battery-consuming apps in system battery settings.\n2. Reduce screen brightness and disconnect unused USB peripherals.\n3. Run official battery health diagnostics.\n4. Escalate to Hardware Support for battery replacement if capacity is degraded."
+    },
+    {
+      "id": 6,
+      "title": "Campus VPN client fails to connect off-campus",
+      "problem_pattern": "VPN client shows certificate or gateway timeout error when connecting from home internet.",
+      "category": "Network Issue",
+      "solution": "1. Verify home internet works without proxy.\n2. Re-download the latest campus VPN profile and approve MFA prompt.\n3. Switch from UDP to TCP fallback in VPN preferences.\n4. Escalate to Network Security Team with VPN client logs."
+    },
+    {
+      "id": 7,
+      "title": "Learning portal LMS webpage loads slowly or times out",
+      "problem_pattern": "University LMS website takes over 30 seconds to load pages or shows 504 gateway timeout.",
+      "category": "Website Performance",
+      "solution": "1. Test loading the LMS in another browser or incognito session.\n2. Disable conflicting browser extensions and clear cache.\n3. Check campus status page for active LMS maintenance.\n4. Escalate to Web Operations if issue persists across browsers."
+    },
+    {
+      "id": 8,
+      "title": "Desktop Outlook application crashes on startup",
+      "problem_pattern": "Microsoft Outlook crashes immediately when opening or fails during profile loading.",
+      "category": "Software Issue",
+      "solution": "1. Start Outlook in Safe Mode (outlook.exe /safe) to check add-ins.\n2. Disable recently added third-party add-ins.\n3. Run Quick Repair on Microsoft Office.\n4. Escalate to Software Support to rebuild the mail profile."
+    },
+    {
+      "id": 9,
+      "title": "Engineering software installer crashes during setup",
+      "problem_pattern": "Unable to install required course software because installer fails with setup error.",
+      "category": "Software Issue",
+      "solution": "1. Verify sufficient disk space and run the installer as Administrator.\n2. Temporarily pause conflicting background updaters.\n3. Check checksum of downloaded installer.\n4. Escalate to Lab Software Support with installer log."
+    },
+    {
+      "id": 10,
+      "title": "Bluetooth headphones fail to pair or have no audio",
+      "problem_pattern": "Bluetooth headphones are turned on and discoverable but laptop fails to pair or audio does not play.",
+      "category": "Hardware Issue",
+      "solution": "1. Confirm headphones are disconnected from nearby phones.\n2. Remove old pairing entry in Bluetooth settings and pair again.\n3. Set headphones as default audio output device.\n4. Escalate to Desktop Support if Bluetooth radio fails to detect any devices."
+    }
+  ],
+  "evaluation_tickets": [
+    {
+      "id": 1,
+      "title": "Cannot sign in after resetting campus password",
+      "description": "I reset my password 2 minutes ago but the student portal still rejects my login.",
+      "provided_category": "General Support",
+      "expected_category": "Account Access",
+      "expected_memory_id": 1
+    },
+    {
+      "id": 2,
+      "title": "Portal login rejected after password change",
+      "description": "Reset my university password and now authentication fails on sign in.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Account Access",
+      "expected_memory_id": 1
+    },
+    {
+      "id": 3,
+      "title": "Campus Wi-Fi keeps dropping in lecture hall",
+      "description": "My laptop wireless connection disconnects every few minutes on campus Wi-Fi.",
+      "provided_category": "Network Issue",
+      "expected_category": "Network Issue",
+      "expected_memory_id": 2
+    },
+    {
+      "id": 4,
+      "title": "Wireless internet disconnects repeatedly on laptop",
+      "description": "Connected to campus Wi-Fi but internet drops constantly.",
+      "provided_category": "Other",
+      "expected_category": "Network Issue",
+      "expected_memory_id": 2
+    },
+    {
+      "id": 5,
+      "title": "Paper stuck in library printer",
+      "description": "Library printer stopped printing and paper is jammed inside the tray.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 3
+    },
+    {
+      "id": 6,
+      "title": "Printer queue stuck with paper jam",
+      "description": "Printer is not printing documents because paper got stuck inside.",
+      "provided_category": "Software Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 3
+    },
+    {
+      "id": 7,
+      "title": "Laptop gets very hot and fan runs loudly",
+      "description": "My laptop overheats during simple browsing and fan makes continuous loud noise.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 4
+    },
+    {
+      "id": 8,
+      "title": "Laptop overheating during normal coursework",
+      "description": "System heats up quickly and fan spins loudly even with only a browser open.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 4
+    },
+    {
+      "id": 9,
+      "title": "Battery drains very quickly after charging",
+      "description": "My laptop battery drops from 100% to 15% in under an hour.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 5
+    },
+    {
+      "id": 10,
+      "title": "Laptop battery does not hold charge",
+      "description": "Battery drains rapidly even after being fully charged overnight.",
+      "provided_category": "Other",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 5
+    },
+    {
+      "id": 11,
+      "title": "Campus VPN gateway timeout from home",
+      "description": "VPN client fails to connect off-campus and displays a certificate/gateway error.",
+      "provided_category": "Network Issue",
+      "expected_category": "Network Issue",
+      "expected_memory_id": 6
+    },
+    {
+      "id": 12,
+      "title": "University LMS website loading very slowly",
+      "description": "The learning portal webpage takes too long to load and shows 504 timeout.",
+      "provided_category": "Website Performance",
+      "expected_category": "Website Performance",
+      "expected_memory_id": 7
+    },
+    {
+      "id": 13,
+      "title": "Outlook crashes immediately when opened",
+      "description": "Desktop Microsoft Outlook app keeps crashing on startup during profile load.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": 8
+    },
+    {
+      "id": 14,
+      "title": "Course software installer fails during setup",
+      "description": "Unable to install engineering software; installer crashes halfway through setup.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": 9
+    },
+    {
+      "id": 15,
+      "title": "Bluetooth headphones won't pair with laptop",
+      "description": "Headphones are turned on and discoverable, but Bluetooth pairing fails.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 10
+    },
+    {
+      "id": 16,
+      "title": "Classroom HDMI projector shows no signal",
+      "description": "Connected laptop via HDMI cable in Room 204 but wall projector stays blank.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": null
+    },
+    {
+      "id": 17,
+      "title": "MATLAB campus license server expired error",
+      "description": "Opening MATLAB shows license manager error -96 on lab workstation.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": null
+    },
+    {
+      "id": 18,
+      "title": "Multi-factor authenticator app lost after phone replacement",
+      "description": "Got a new phone and no longer have 2FA codes to approve campus sign in.",
+      "provided_category": "Account Access",
+      "expected_category": "Account Access",
+      "expected_memory_id": null
+    },
+    {
+      "id": 19,
+      "title": "USB-C docking station not detecting external monitor",
+      "description": "Plugged USB-C dock into laptop; monitor stays black and USB ports stay dead.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": null
+    },
+    {
+      "id": 20,
+      "title": "Ethernet wall jack in dorm has no link light",
+      "description": "Plugged ethernet cable into wall port B12 and laptop shows cable unplugged.",
+      "provided_category": "Network Issue",
+      "expected_category": "Network Issue",
+      "expected_memory_id": null
+    },
+    {
+      "id": 21,
+      "title": "Library checkout kiosk touchscreen unresponsive",
+      "description": "Touchscreen on self-checkout terminal 2 does not register taps.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": null
+    },
+    {
+      "id": 22,
+      "title": "How to request additional cloud storage quota",
+      "description": "Need guidance on requesting 50 GB extra research storage for thesis data.",
+      "provided_category": "General Support",
+      "expected_category": "General Support",
+      "expected_memory_id": null
+    },
+    {
+      "id": 23,
+      "title": "Campus shuttle tracker webpage returning 404 error",
+      "description": "Opening the bus tracker webpage gives HTTP 404 page not found.",
+      "provided_category": "Website Performance",
+      "expected_category": "Website Performance",
+      "expected_memory_id": null
+    },
+    {
+      "id": 24,
+      "title": "Python compiler environment missing C++ build tools",
+      "description": "Installing a package in lab Python fails asking for Microsoft C++ Build Tools.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": null
+    }
+  ]
+}
