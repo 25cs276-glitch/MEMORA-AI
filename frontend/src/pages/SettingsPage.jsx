@@ -192,6 +192,22 @@ export default function SettingsPage({ currentUser, onLogout }) {
               <span>Duplicate Threshold</span>
               <strong>{config.duplicate_problem_threshold}</strong>
             </div>
+            <div>
+              <span>Primary Memory Provider</span>
+              <strong>{config.memory_provider?.primary || "Meko"}</strong>
+            </div>
+            <div>
+              <span>Meko Configuration</span>
+              <strong>
+                {config.memory_provider?.configured
+                  ? "Configured; live status on Dashboard"
+                  : "Not configured"}
+              </strong>
+            </div>
+            <div>
+              <span>Legacy Memory Fallback</span>
+              <strong>PostgreSQL CollectiveMemory</strong>
+            </div>
           </div>
         </section>
       )}

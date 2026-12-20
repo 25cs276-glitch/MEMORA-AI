@@ -198,12 +198,16 @@ class SolutionAgent:
         description: str,
         category: str,
         retrieved_memory=None,
+        knowledge_context: list[str] | None = None,
     ):
         # Reuse verified memory first
         if retrieved_memory is not None and getattr(retrieved_memory, "solution", None):
             return {
                 "solution": retrieved_memory.solution,
-                "source": self.SOURCE_MEMORY,
+                "source": {
+                    "meko_memory": "Meko Memory",
+                    "meko_shared_knowledge": "Meko Shared Knowledge",
+                }.get(getattr(retrieved_memory, "memory_source", None), self.SOURCE_MEMORY),
                 "model": None,
                 "memory_used": True,
                 "requires_investigation": False,
@@ -251,6 +255,9 @@ Return only the user-facing solution with no internal notes.
                 "description": str(description)[:3000],
                 "category": str(category)[:100],
                 "previously_attempted_actions": attempted_actions,
+                "retrieved_knowledge_base_context": [
+                    str(item)[:1500] for item in (knowledge_context or [])[:3]
+                ],
             }
 
             prompt = (

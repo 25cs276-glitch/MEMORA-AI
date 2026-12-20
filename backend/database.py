@@ -8,7 +8,7 @@ load_dotenv()
 
 
 def build_database_url():
-    """Build the SQLAlchemy database URL from environment configuration."""
+    """Build the SQLAlchemy URL from explicit or component environment settings."""
     explicit_url = os.getenv("DATABASE_URL")
     if explicit_url:
         return explicit_url

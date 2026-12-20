@@ -71,6 +71,7 @@ export const api = {
   getMe: () => request("/api/auth/me"),
 
   getDashboardStats: () => request("/api/dashboard/stats"),
+  getMekoStatus: () => request("/api/integrations/meko/status"),
 
   createTicket: (payload) =>
     request("/api/tickets", {

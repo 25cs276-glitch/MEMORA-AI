@@ -4,6 +4,7 @@ import {
   TICKET_CATEGORIES,
   TICKET_PRIORITIES,
   getStatusLabel,
+  getMemorySourceLabel,
   isReviewerRole,
 } from "../constants";
 
@@ -199,11 +200,21 @@ export default function SubmitTicketPage({
               <strong>{result.solution_source}</strong>
             </div>
             <div>
+              <span>Memory Provider</span>
+              <strong>
+                {getMemorySourceLabel(result.memory_source)}
+              </strong>
+            </div>
+            <div>
+              <span>Meko Status</span>
+              <strong>{result.meko_status || "disabled"}</strong>
+            </div>
+            <div>
               <span>Memory Similarity</span>
               <strong>
                 {result.similarity_score != null
                   ? `${(Number(result.similarity_score) * 100).toFixed(1)}%`
-                  : "N/A"}
+                  : "Not supplied"}
               </strong>
             </div>
             <div>
@@ -265,10 +276,13 @@ export default function SubmitTicketPage({
                 ? "Verified Collective Memory Matched"
                 : "Human Review Required"}
             </h3>
-            {result.matched_memory_title && (
+            {(result.matched_memory_title || result.meko_memory_id) && (
               <p>
-                <strong>Matched Memory:</strong> #{result.matched_memory_id} —{" "}
-                {result.matched_memory_title}
+                <strong>Matched Memory:</strong>{" "}
+                {result.meko_memory_id
+                  ? `Meko ${result.meko_memory_id}`
+                  : `#${result.matched_memory_id}`}{" "}
+                — {result.matched_memory_title}
               </p>
             )}
             <p>

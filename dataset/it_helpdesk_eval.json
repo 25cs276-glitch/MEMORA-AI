@@ -1,8 +1,21 @@
 {
   "metadata": {
     "domain": "College & Organization IT Helpdesk",
-    "description": "Anonymized representative benchmark dataset for evaluating MEMORA AI classification, semantic retrieval, and verification.",
-    "limitations": "Synthetic representative dataset (10 verified memories, 24 labelled evaluation tickets). Real-world distributions vary by semester, hardware fleet, and phrasing."
+    "description": "Fully synthetic IT helpdesk benchmark for classification, Meko-first retrieval, safe reuse and no-match evaluation.",
+    "limitations": "36 labelled synthetic tickets and 10 synthetic reference memories. Live Meko metrics require seeding the named synthetic memories into the configured datapack and running the opt-in live benchmark. This dataset does not establish production performance.",
+    "synthetic_only": true,
+    "live_meko_seed_memory_keys": [
+      "MEMORA-BENCH-MEMORY-01",
+      "MEMORA-BENCH-MEMORY-02",
+      "MEMORA-BENCH-MEMORY-03",
+      "MEMORA-BENCH-MEMORY-04",
+      "MEMORA-BENCH-MEMORY-05",
+      "MEMORA-BENCH-MEMORY-06",
+      "MEMORA-BENCH-MEMORY-07",
+      "MEMORA-BENCH-MEMORY-08",
+      "MEMORA-BENCH-MEMORY-09",
+      "MEMORA-BENCH-MEMORY-10"
+    ]
   },
   "verified_memories": [
     {
@@ -83,7 +96,9 @@
       "description": "I reset my password 2 minutes ago but the student portal still rejects my login.",
       "provided_category": "General Support",
       "expected_category": "Account Access",
-      "expected_memory_id": 1
+      "expected_memory_id": 1,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-01",
+      "case_type": "repeat"
     },
     {
       "id": 2,
@@ -91,7 +106,9 @@
       "description": "Reset my university password and now authentication fails on sign in.",
       "provided_category": "Hardware Issue",
       "expected_category": "Account Access",
-      "expected_memory_id": 1
+      "expected_memory_id": 1,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-01",
+      "case_type": "repeat"
     },
     {
       "id": 3,
@@ -99,7 +116,9 @@
       "description": "My laptop wireless connection disconnects every few minutes on campus Wi-Fi.",
       "provided_category": "Network Issue",
       "expected_category": "Network Issue",
-      "expected_memory_id": 2
+      "expected_memory_id": 2,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-02",
+      "case_type": "repeat"
     },
     {
       "id": 4,
@@ -107,7 +126,9 @@
       "description": "Connected to campus Wi-Fi but internet drops constantly.",
       "provided_category": "Other",
       "expected_category": "Network Issue",
-      "expected_memory_id": 2
+      "expected_memory_id": 2,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-02",
+      "case_type": "repeat"
     },
     {
       "id": 5,
@@ -115,7 +136,9 @@
       "description": "Library printer stopped printing and paper is jammed inside the tray.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 3
+      "expected_memory_id": 3,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-03",
+      "case_type": "repeat"
     },
     {
       "id": 6,
@@ -123,7 +146,9 @@
       "description": "Printer is not printing documents because paper got stuck inside.",
       "provided_category": "Software Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 3
+      "expected_memory_id": 3,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-03",
+      "case_type": "repeat"
     },
     {
       "id": 7,
@@ -131,7 +156,9 @@
       "description": "My laptop overheats during simple browsing and fan makes continuous loud noise.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 4
+      "expected_memory_id": 4,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-04",
+      "case_type": "repeat"
     },
     {
       "id": 8,
@@ -139,7 +166,9 @@
       "description": "System heats up quickly and fan spins loudly even with only a browser open.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 4
+      "expected_memory_id": 4,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-04",
+      "case_type": "repeat"
     },
     {
       "id": 9,
@@ -147,7 +176,9 @@
       "description": "My laptop battery drops from 100% to 15% in under an hour.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 5
+      "expected_memory_id": 5,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-05",
+      "case_type": "repeat"
     },
     {
       "id": 10,
@@ -155,7 +186,9 @@
       "description": "Battery drains rapidly even after being fully charged overnight.",
       "provided_category": "Other",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 5
+      "expected_memory_id": 5,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-05",
+      "case_type": "repeat"
     },
     {
       "id": 11,
@@ -163,7 +196,9 @@
       "description": "VPN client fails to connect off-campus and displays a certificate/gateway error.",
       "provided_category": "Network Issue",
       "expected_category": "Network Issue",
-      "expected_memory_id": 6
+      "expected_memory_id": 6,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-06",
+      "case_type": "repeat"
     },
     {
       "id": 12,
@@ -171,7 +206,9 @@
       "description": "The learning portal webpage takes too long to load and shows 504 timeout.",
       "provided_category": "Website Performance",
       "expected_category": "Website Performance",
-      "expected_memory_id": 7
+      "expected_memory_id": 7,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-07",
+      "case_type": "repeat"
     },
     {
       "id": 13,
@@ -179,7 +216,9 @@
       "description": "Desktop Microsoft Outlook app keeps crashing on startup during profile load.",
       "provided_category": "Software Issue",
       "expected_category": "Software Issue",
-      "expected_memory_id": 8
+      "expected_memory_id": 8,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-08",
+      "case_type": "repeat"
     },
     {
       "id": 14,
@@ -187,7 +226,9 @@
       "description": "Unable to install engineering software; installer crashes halfway through setup.",
       "provided_category": "Software Issue",
       "expected_category": "Software Issue",
-      "expected_memory_id": 9
+      "expected_memory_id": 9,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-09",
+      "case_type": "repeat"
     },
     {
       "id": 15,
@@ -195,7 +236,9 @@
       "description": "Headphones are turned on and discoverable, but Bluetooth pairing fails.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": 10
+      "expected_memory_id": 10,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-10",
+      "case_type": "repeat"
     },
     {
       "id": 16,
@@ -203,7 +246,9 @@
       "description": "Connected laptop via HDMI cable in Room 204 but wall projector stays blank.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 17,
@@ -211,7 +256,9 @@
       "description": "Opening MATLAB shows license manager error -96 on lab workstation.",
       "provided_category": "Software Issue",
       "expected_category": "Software Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 18,
@@ -219,7 +266,9 @@
       "description": "Got a new phone and no longer have 2FA codes to approve campus sign in.",
       "provided_category": "Account Access",
       "expected_category": "Account Access",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 19,
@@ -227,7 +276,9 @@
       "description": "Plugged USB-C dock into laptop; monitor stays black and USB ports stay dead.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 20,
@@ -235,7 +286,9 @@
       "description": "Plugged ethernet cable into wall port B12 and laptop shows cable unplugged.",
       "provided_category": "Network Issue",
       "expected_category": "Network Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 21,
@@ -243,7 +296,9 @@
       "description": "Touchscreen on self-checkout terminal 2 does not register taps.",
       "provided_category": "Hardware Issue",
       "expected_category": "Hardware Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 22,
@@ -251,7 +306,9 @@
       "description": "Need guidance on requesting 50 GB extra research storage for thesis data.",
       "provided_category": "General Support",
       "expected_category": "General Support",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 23,
@@ -259,7 +316,9 @@
       "description": "Opening the bus tracker webpage gives HTTP 404 page not found.",
       "provided_category": "Website Performance",
       "expected_category": "Website Performance",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     },
     {
       "id": 24,
@@ -267,7 +326,129 @@
       "description": "Installing a package in lab Python fails asking for Microsoft C++ Build Tools.",
       "provided_category": "Software Issue",
       "expected_category": "Software Issue",
-      "expected_memory_id": null
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
+    },
+    {
+      "id": 25,
+      "title": "Wireless login keeps dropping after reconnect",
+      "description": "After reconnecting to campus Wi-Fi, the laptop disconnects again every few minutes in the library.",
+      "provided_category": "Network Issue",
+      "expected_category": "Network Issue",
+      "expected_memory_id": 2,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-02",
+      "case_type": "repeat"
+    },
+    {
+      "id": 26,
+      "title": "Account still locked after password change",
+      "description": "The campus account remains locked and sign-in fails after the password was reset this morning.",
+      "provided_category": "Account Access",
+      "expected_category": "Account Access",
+      "expected_memory_id": 1,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-01",
+      "case_type": "repeat"
+    },
+    {
+      "id": 27,
+      "title": "Printer reports jam when paper path is clear",
+      "description": "The library printer shows a paper jam; paper was removed and the queue is still stuck.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 3,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-03",
+      "case_type": "repeat"
+    },
+    {
+      "id": 28,
+      "title": "Notebook loses charge while asleep",
+      "description": "The laptop battery drops quickly between classes even after a full charge.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 5,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-05",
+      "case_type": "repeat"
+    },
+    {
+      "id": 29,
+      "title": "Remote VPN times out from home network",
+      "description": "The campus VPN client times out repeatedly on a home connection.",
+      "provided_category": "Network Issue",
+      "expected_category": "Network Issue",
+      "expected_memory_id": 6,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-06",
+      "case_type": "repeat"
+    },
+    {
+      "id": 30,
+      "title": "Learning portal takes several minutes to open",
+      "description": "The university learning site loads slowly and sometimes times out on different browsers.",
+      "provided_category": "Website Performance",
+      "expected_category": "Website Performance",
+      "expected_memory_id": 7,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-07",
+      "case_type": "repeat"
+    },
+    {
+      "id": 31,
+      "title": "Mail client closes immediately on startup",
+      "description": "The desktop mail application crashes as soon as it opens after login.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": 8,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-08",
+      "case_type": "repeat"
+    },
+    {
+      "id": 32,
+      "title": "Course application installer exits during setup",
+      "description": "The course software setup wizard stops before installation completes.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": 9,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-09",
+      "case_type": "repeat"
+    },
+    {
+      "id": 33,
+      "title": "Wireless headset is visible but pairing fails",
+      "description": "Bluetooth headphones appear in the laptop device list but pairing never completes.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": 10,
+      "expected_memory_key": "MEMORA-BENCH-MEMORY-10",
+      "case_type": "repeat"
+    },
+    {
+      "id": 34,
+      "title": "Portal rejects sign-in during scheduled maintenance",
+      "description": "The portal is unavailable because a maintenance notice is displayed; password reset does not apply.",
+      "provided_category": "Account Access",
+      "expected_category": "Account Access",
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "false_match"
+    },
+    {
+      "id": 35,
+      "title": "Wi-Fi wording but physical Ethernet port is damaged",
+      "description": "The report mentions campus wireless, but inspection shows the laptop Ethernet connector is physically bent and cannot hold a cable.",
+      "provided_category": "Hardware Issue",
+      "expected_category": "Hardware Issue",
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "false_match"
+    },
+    {
+      "id": 36,
+      "title": "Installer blocked by missing administrator rights",
+      "description": "A software installer opens correctly but stops with an administrator permissions message on a managed lab computer.",
+      "provided_category": "Software Issue",
+      "expected_category": "Software Issue",
+      "expected_memory_id": null,
+      "expected_memory_key": null,
+      "case_type": "first_time"
     }
   ]
 }

@@ -21,6 +21,7 @@ function App() {
   const [dashboardStats, setDashboardStats] = useState(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
+  const [mekoStatus, setMekoStatus] = useState(null);
 
   const [inspectTicketId, setInspectTicketId] = useState(null);
   const [activityTicketId, setActivityTicketId] = useState(null);
@@ -29,8 +30,12 @@ function App() {
     setDashboardLoading(true);
     setDashboardError("");
     try {
-      const data = await api.getDashboardStats();
+      const [data, meko] = await Promise.all([
+        api.getDashboardStats(),
+        api.getMekoStatus().catch(() => null),
+      ]);
       setDashboardStats(data);
+      setMekoStatus(meko);
     } catch (err) {
       setDashboardError(err.message || "Unable to load dashboard statistics.");
     } finally {
@@ -77,9 +82,13 @@ function App() {
     (async () => {
       setDashboardLoading(true);
       try {
-        const data = await api.getDashboardStats();
+        const [data, meko] = await Promise.all([
+          api.getDashboardStats(),
+          api.getMekoStatus().catch(() => null),
+        ]);
         if (active) {
           setDashboardStats(data);
+          setMekoStatus(meko);
           setDashboardError("");
         }
       } catch (err) {
@@ -237,6 +246,17 @@ function App() {
             {currentUser.username}
           </div>
           <p>{currentUser.role}</p>
+          <p>
+            API {api.getBaseUrl().replace("http://", "").replace("https://", "")}
+          </p>
+          <p>
+            Meko{" "}
+            {mekoStatus?.connection?.connected === true
+              ? "connected"
+              : mekoStatus?.configured
+                ? "configured"
+                : "not configured"}
+          </p>
         </div>
       </aside>
 
@@ -244,6 +264,7 @@ function App() {
         {activePage === "dashboard" && (
           <DashboardPage
             stats={dashboardStats}
+            mekoStatus={mekoStatus}
             loading={dashboardLoading}
             error={dashboardError}
             onNavigate={setActivePage}

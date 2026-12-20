@@ -12,6 +12,21 @@ def test_relevant_verified_memory_passes():
     assert res["confidence"] == 86.0
 
 
+def test_meko_approved_memory_without_cosine_is_reusable():
+    agent = VerificationAgent()
+    res = agent.verify_solution(
+        solution_result={
+            "solution": "Forget the network and reconnect.",
+            "memory_used": True,
+            "source": "Meko Memory",
+        },
+        similarity_score=None,
+    )
+    assert res["verified"] is True
+    assert res["decision"] == "recommend_solution"
+    assert res["similarity_score"] is None
+
+
 def test_low_similarity_requires_human_review():
     agent = VerificationAgent()
     res = agent.verify_solution(

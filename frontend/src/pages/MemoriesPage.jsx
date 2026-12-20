@@ -146,8 +146,8 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
           <p className="eyebrow">KNOWLEDGE MANAGEMENT</p>
           <h1>Collective Memory Center</h1>
           <p className="page-subtitle">
-            Search verified memories semantically, inspect source tickets, and audit
-            solution revision history.
+            Search Meko approved memories first, then preserved PostgreSQL fallback
+            memories; inspect source tickets and audit solution revisions.
           </p>
         </div>
         {canCreate && (
@@ -410,6 +410,13 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
                     Embedding: {memory.has_embedding ? "Available" : "Missing"}
                   </span>
                   <span>Reuses: {memory.usage_count ?? 0}</span>
+                  <span>
+                    Source: {memory.source === "meko_shared_knowledge"
+                      ? "Meko Shared Knowledge"
+                      : memory.source === "meko_memory"
+                        ? "Meko Memory"
+                        : "PostgreSQL Fallback"}
+                  </span>
                   {memory.source_ticket_id && (
                     <span>Source Ticket: #{memory.source_ticket_id}</span>
                   )}

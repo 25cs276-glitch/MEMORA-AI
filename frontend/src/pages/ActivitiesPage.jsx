@@ -169,6 +169,22 @@ export default function ActivitiesPage({ selectedTicketId, onClearTicket }) {
                       Error: {activity.error_message}
                     </div>
                   )}
+                  {activity.details?.memory_source && (
+                    <p className="activity-action">
+                      Memory source: <strong>{
+                        activity.details.memory_source === "meko_memory"
+                          ? "Meko Memory"
+                          : activity.details.memory_source === "meko_shared_knowledge"
+                            ? "Meko Shared Knowledge"
+                            : activity.details.memory_source === "postgres_fallback"
+                              ? "PostgreSQL Fallback"
+                              : "No verified memory"
+                      }</strong>
+                      {activity.details.meko_status
+                        ? ` · Meko ${activity.details.meko_status}`
+                        : ""}
+                    </p>
+                  )}
                   <details className="activity-details">
                     <summary>View activity payload</summary>
                     <pre>{JSON.stringify(activity.details, null, 2)}</pre>
