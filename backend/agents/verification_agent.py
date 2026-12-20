@@ -55,6 +55,9 @@ class VerificationAgent:
                 "reason": "Solution failed automated validation checks. Human review is required.",
             }
 
+        meko_sources = {"Meko Memory", "Meko Shared Knowledge"}
+        source = solution_result.get("source")
+
         # Step 4: Only relevant verified collective memory can pass automatic verification
         if memory_used is True and score >= threshold:
             return {
@@ -63,6 +66,18 @@ class VerificationAgent:
                 "similarity_score": round(score * 100, 2),
                 "decision": "recommend_solution",
                 "reason": "Solution retrieved from relevant verified collective memory.",
+            }
+        if memory_used is True and source in meko_sources and similarity_score is None:
+            return {
+                "verified": True,
+                "confidence": 90,
+                "similarity_score": None,
+                "decision": "recommend_solution",
+                "reason": (
+                    "Solution retrieved from a human-approved MEMORA memory in Meko. "
+                    "Meko did not supply a cosine similarity score; reuse is authorized "
+                    "by MEMORA approval metadata, not an estimated similarity."
+                ),
             }
 
         # Step 5: All other solutions (low similarity, Ollama-generated, fallback) require human review

@@ -40,3 +40,13 @@ export function isStaffRole(role) {
 export function isReviewerRole(role) {
   return ["Administrator", "Reviewer"].includes(role);
 }
+
+export function getMemorySourceLabel(source) {
+  const labels = {
+    meko_memory: "Meko Memory",
+    meko_shared_knowledge: "Meko Shared Knowledge",
+    postgres_fallback: "PostgreSQL Fallback",
+    newly_generated: "Newly generated",
+  };
+  return Object.hasOwn(labels, source) ? labels[source] : "Unknown source";
+}

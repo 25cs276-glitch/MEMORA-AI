@@ -292,6 +292,11 @@ export default function TicketsPage({
                 )}
 
                 <h4>Suggested / Approved Solution</h4>
+                {selectedDetail.latest_solution?.source && (
+                  <p>
+                    Memory source: <strong>{selectedDetail.latest_solution.source}</strong>
+                  </p>
+                )}
                 <pre className="solution-pre">
                   {selectedDetail.latest_solution?.solution_text ||
                     selectedDetail.agent_solution_text ||

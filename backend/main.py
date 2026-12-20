@@ -1,5 +1,6 @@
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+import asyncio
 from datetime import datetime, timezone
 import logging
 import math
@@ -16,6 +17,16 @@ from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
+from database import SessionLocal
+from integrations.meko_client import (
+    MekoMCPClient,
+    MekoSettings,
+    MekoUnavailable,
+    extract_conversation_id,
+    extract_search_hits,
+    parse_approved_memory_text,
+)
+from integrations.meko_outbox import enqueue_approved_learning, process_one as process_meko_outbox_one
 
 from agents.memory_retrieval_agent import MemoryRetrievalAgent
 from agents.orchestrator import MEMORAOrchestrator
@@ -26,6 +37,7 @@ from models import (
     AgentActivity,
     CollectiveMemory,
     MemoryAudit,
+    MekoMemoryOutbox,
     SecurityAuditLog,
     Solution,
     Ticket,
@@ -129,12 +141,15 @@ memory_agent = MemoryRetrievalAgent(
 ticket_analysis_agent = TicketAnalysisAgent()
 solution_agent = SolutionAgent()
 verification_agent = VerificationAgent()
+meko_settings = MekoSettings.from_env()
+meko_client = MekoMCPClient(meko_settings)
 
 orchestrator = MEMORAOrchestrator(
     ticket_analysis_agent=ticket_analysis_agent,
     memory_retrieval_agent=memory_agent,
     solution_agent=solution_agent,
     verification_agent=verification_agent,
+    meko_client=meko_client,
 )
 
 
@@ -154,7 +169,35 @@ async def lifespan(_app: FastAPI):
 
         threading.Thread(target=_warmup_model, daemon=True).start()
 
-    yield
+    worker_task = None
+    if meko_settings.configured:
+        async def run_outbox_worker():
+            while True:
+                try:
+                    def process_one_row():
+                        db = SessionLocal()
+                        try:
+                            return process_meko_outbox_one(db, meko_client)
+                        finally:
+                            db.close()
+                    processed = await asyncio.to_thread(process_one_row)
+                except Exception as exc:
+                    # An absent outbox table means the explicitly versioned
+                    # migration has not been applied; do not fail app startup.
+                    logger.warning("Meko outbox worker deferred (%s).", type(exc).__name__)
+                    processed = False
+                await asyncio.sleep(2 if processed else 10)
+
+        worker_task = asyncio.create_task(run_outbox_worker(), name="meko-outbox-worker")
+    try:
+        yield
+    finally:
+        if worker_task:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
 
 
 _runtime_env = os.getenv("MEMORA_ENV", "development").strip().lower()
@@ -370,6 +413,7 @@ def _serialize_memory(memory: CollectiveMemory, similarity_score: float | None =
         "verified": memory.verified,
         "has_embedding": MemoryRetrievalAgent._is_valid_embedding(memory.embedding),
         "source_ticket_id": memory.source_ticket_id,
+        "source": "postgres_fallback",
         "approved_by": memory.approved_by,
         "usage_count": memory.usage_count or 0,
         "created_at": memory.created_at,
@@ -427,6 +471,11 @@ def api_status():
         "embedding_model": "all-MiniLM-L6-v2",
         "generation_model": solution_agent.model,
         "ollama": _check_ollama_status(),
+        "memory_provider": {
+            "primary": "Meko",
+            "fallback": "PostgreSQL CollectiveMemory",
+            **meko_settings.public_status(),
+        },
         "message": "MEMORA AI is ready!",
     }
 
@@ -440,6 +489,7 @@ def health_check(db: Session = Depends(get_db)):
             "backend": "running",
             "database": "connected",
             "project": "MEMORA AI",
+            "memory_provider": meko_settings.public_status(),
         }
     except Exception as error:
         logger.error("Health check error: %s", error)
@@ -703,7 +753,87 @@ def get_system_config(
         "retrieval_threshold": memory_agent.threshold,
         "verification_threshold": 0.78,
         "duplicate_problem_threshold": DUPLICATE_PROBLEM_THRESHOLD,
+        "memory_provider": {
+            "primary": "Meko",
+            "fallback": "PostgreSQL CollectiveMemory",
+            **meko_settings.public_status(),
+        },
         "roles": list(ROLES),
+    }
+
+
+@app.get("/api/integrations/meko/status")
+def get_meko_integration_status(
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+):
+    queue = {"available": True, "pending": 0, "retry": 0, "failed": 0,
+             "succeeded": 0, "shared": 0}
+    try:
+        for name in ("pending", "retry", "failed", "succeeded"):
+            queue[name] = db.query(MekoMemoryOutbox).filter(
+                MekoMemoryOutbox.status == name
+            ).count()
+        queue["shared"] = db.query(MekoMemoryOutbox).filter(
+            MekoMemoryOutbox.status == "succeeded",
+            MekoMemoryOutbox.shared.is_(True),
+        ).count()
+    except Exception:
+        db.rollback()
+        queue["available"] = False
+    connection = {"checked": False, "connected": None, "available_tools": [],
+                  "datapack_verified": None}
+    if meko_settings.configured:
+        connection["checked"] = True
+        try:
+            tools = meko_client.discover_tools()
+            names = {tool["name"] for tool in tools}
+            connection["available_tools"] = sorted(names.intersection({
+                "context_search", "knowledgebase_search", "memory_add",
+                "memory_search", "memory_promote", "conversation_create",
+                "conversation_add_message", "datapack_describe",
+            }))
+            if "datapack_describe" in names:
+                if "conversation_create" not in names:
+                    raise MekoUnavailable(
+                        "Meko does not expose conversation_create for datapack verification."
+                    )
+                conversation = meko_client.create_conversation(
+                    "memora-ai-integration-status",
+                    "MEMORA integration status check",
+                    metadata={"source": "MEMORA-AI", "purpose": "status-check"},
+                )
+                conversation_id = extract_conversation_id(conversation)
+                if not conversation_id:
+                    raise MekoUnavailable(
+                        "Meko conversation_create did not return a UUID identifier."
+                    )
+                details = meko_client.call("datapack_describe", {
+                    "datapack_id": meko_settings.datapack_id,
+                    "include_status": False,
+                    "conversation_id": conversation_id,
+                })
+                connection["connected"] = not bool(
+                    isinstance(details, dict) and (details.get("error") or details.get("detail"))
+                )
+                described = details.get("datapack", details) if isinstance(details, dict) else {}
+                if isinstance(described, dict):
+                    returned_id = described.get("id") or described.get("datapack_id")
+                    connection["datapack_verified"] = (
+                        str(returned_id) == meko_settings.datapack_id if returned_id else None
+                    )
+            else:
+                connection["connected"] = True
+        except Exception as exc:
+            connection["connected"] = False
+            connection["error"] = type(exc).__name__
+    return {
+        **meko_settings.public_status(),
+        "primary_memory_provider": "Meko",
+        "fallback_memory_provider": "PostgreSQL CollectiveMemory",
+        "queue": queue,
+        "promotion_enabled": meko_settings.promote_approved_memories,
+        "connection": connection,
     }
 
 
@@ -857,6 +987,10 @@ def create_ticket(
             "status": new_ticket.status,
             "memory_found": orchestrator_result["memory_found"],
             "matched_memory_id": matched_memory_id,
+            "meko_memory_id": orchestrator_result.get("meko_memory_id"),
+            "memory_source": orchestrator_result.get("memory_source", "postgres_fallback"),
+            "meko_status": orchestrator_result.get("meko_status", "disabled"),
+            "knowledge_base_hits": orchestrator_result.get("knowledge_base_hits", 0),
             "matched_memory_title": orchestrator_result["matched_memory_title"],
             "similarity_score": orchestrator_result["similarity_score"],
             "suggested_solution": orchestrator_result["suggested_solution"],
@@ -1174,6 +1308,48 @@ def search_memories(
         if len(query) > 1000:
             raise HTTPException(status_code=400, detail="Search query is too long")
 
+        if meko_settings.configured:
+            try:
+                mcp_result = meko_client.context_search(query, limit=limit)
+                meko_hits = extract_search_hits(mcp_result, "memory")
+                def to_meko_results(hits):
+                    mapped = []
+                    for hit in hits:
+                        if not hit.get("verified") or not hit.get("id"):
+                            continue
+                        metadata = hit.get("metadata") or {}
+                        try:
+                            score = float(hit.get("score"))
+                        except (TypeError, ValueError):
+                            score = None
+                        mapped.append({
+                            "id": f"meko:{hit['id']}",
+                            "title": hit.get("title") or "Approved Meko memory",
+                            "problem_pattern": hit.get("problem_pattern") or metadata.get("problem_pattern") or "",
+                            "category": metadata.get("category"),
+                            "solution": hit.get("solution"),
+                            "confidence": metadata.get("confidence", 100),
+                            "verified": True,
+                            "has_embedding": True,
+                            "source_ticket_id": metadata.get("source_ticket_id"),
+                            "usage_count": 0,
+                            "similarity_score": score,
+                            "source": "meko_shared_knowledge" if hit.get("shared") else "meko_memory",
+                        })
+                    return mapped
+                primary_results = to_meko_results(meko_hits)
+                if not primary_results:
+                    direct_hits = extract_search_hits(
+                        meko_client.memory_search(query, limit=limit), "memory"
+                    )
+                    primary_results = to_meko_results(direct_hits)
+                if primary_results:
+                    # Preserve Meko's composite relevance order. Its `score`
+                    # is not a cosine similarity and must not be re-ranked as one.
+                    return primary_results[:limit]
+            except MekoUnavailable as exc:
+                logger.info("Meko Memory Center search unavailable (%s); using PostgreSQL fallback.", type(exc).__name__)
+
         query_embedding = generate_embedding(query)
         memories = (
             db.query(CollectiveMemory)
@@ -1202,6 +1378,8 @@ def search_memories(
             db.commit()
 
         results.sort(key=lambda item: item["similarity_score"], reverse=True)
+        for item in results:
+            item["source"] = "postgres_fallback"
         return results[:limit]
 
     except HTTPException:
@@ -1215,10 +1393,77 @@ def search_memories(
 
 @app.get("/api/memories/{memory_id}")
 def get_memory_detail(
-    memory_id: int,
+    memory_id: str,
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
+    if memory_id.startswith("meko:"):
+        external_id = memory_id.removeprefix("meko:")
+        if not meko_settings.configured:
+            raise HTTPException(status_code=503, detail="Meko is not configured; this memory is unavailable.")
+        try:
+            result = meko_client.memory_get_by_id(external_id)
+        except MekoUnavailable as exc:
+            raise HTTPException(status_code=503, detail="Meko memory detail is temporarily unavailable.") from exc
+        item = result.get("memory", result) if isinstance(result, dict) else {}
+        if not isinstance(item, dict):
+            item = {}
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        parsed_text = parse_approved_memory_text(item.get("text") or item.get("content") or "")
+        if not (
+            metadata.get("source") == "MEMORA-AI"
+            and metadata.get("memora_verified") is True
+            and metadata.get("review_status") == "approved"
+        ):
+            raise HTTPException(status_code=404, detail="Approved Meko memory not found.")
+        try:
+            outbox = (
+                db.query(MekoMemoryOutbox)
+                .filter(MekoMemoryOutbox.meko_memory_id == external_id)
+                .order_by(MekoMemoryOutbox.id.desc())
+                .first()
+            )
+        except Exception:
+            db.rollback()
+            outbox = None
+        local_memory_id = outbox.memory_id if outbox else None
+        audits = (
+            db.query(MemoryAudit)
+            .filter(MemoryAudit.memory_id == local_memory_id)
+            .order_by(MemoryAudit.id.desc())
+            .all()
+            if local_memory_id else []
+        )
+        return {
+            "id": memory_id,
+            "title": item.get("title") or metadata.get("title") or parsed_text.get("title") or "Approved Meko memory",
+            "problem_pattern": item.get("problem_pattern") or metadata.get("problem_pattern") or parsed_text.get("problem_pattern") or "",
+            "category": item.get("category") or metadata.get("category"),
+            "solution": item.get("solution") or metadata.get("solution") or parsed_text.get("solution") or item.get("text") or "",
+            "confidence": metadata.get("confidence", 100),
+            "verified": True,
+            "has_embedding": True,
+            "source_ticket_id": metadata.get("source_ticket_id"),
+            "source": "meko_shared_knowledge" if (
+                item.get("shared") is True or item.get("promoted") is True
+                or metadata.get("shared") is True or metadata.get("promoted") is True
+                or metadata.get("visibility") == "shared"
+            ) else "meko_memory",
+            "history": [
+                {"id": audit.id, "action": audit.action, "ticket_id": audit.ticket_id,
+                 "previous_solution": audit.previous_solution, "new_solution": audit.new_solution,
+                 "previous_confidence": audit.previous_confidence,
+                 "new_confidence": audit.new_confidence,
+                 "similarity_score": audit.similarity_score,
+                 "actor_name": audit.actor_name, "notes": audit.notes,
+                 "created_at": audit.created_at}
+                for audit in audits
+            ],
+        }
+    try:
+        memory_id = int(memory_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Collective memory not found") from exc
     memory = db.query(CollectiveMemory).filter(CollectiveMemory.id == memory_id).first()
     if not memory:
         raise HTTPException(status_code=404, detail="Collective memory not found")
@@ -1373,6 +1618,7 @@ def submit_ticket_feedback(
                     matched_memory.category = ticket.category
                 matched_memory.approved_by = reviewer.id
                 memory_id = matched_memory.id
+                memory_to_publish = matched_memory
 
                 db.add(
                     MemoryAudit(
@@ -1407,6 +1653,7 @@ def submit_ticket_feedback(
                 db.add(new_memory)
                 db.flush()
                 memory_id = new_memory.id
+                memory_to_publish = new_memory
 
                 db.add(
                     MemoryAudit(
@@ -1447,6 +1694,19 @@ def submit_ticket_feedback(
                 )
             )
 
+            # Queue Meko delivery in the same PostgreSQL transaction as the
+            # approval, local memory update, audit and resolved ticket state.
+            enqueue_approved_learning(
+                db,
+                ticket_id=ticket.id,
+                memory_id=memory_to_publish.id,
+                actor_id=reviewer.id,
+                title=memory_to_publish.title,
+                problem_pattern=memory_to_publish.problem_pattern,
+                solution=memory_to_publish.solution,
+                category=memory_to_publish.category,
+            )
+
             db.commit()
             db.refresh(ticket)
 
@@ -1469,6 +1729,7 @@ def submit_ticket_feedback(
                 "duplicate_memory": matched_memory is not None,
                 "duplicate_similarity": round(best_score, 4) if matched_memory else None,
                 "saved_solution": solution_text,
+                "meko_write_status": "pending",
             }
 
         # REJECT SOLUTION (never modifies CollectiveMemory)
@@ -1655,6 +1916,24 @@ def get_dashboard_stats(
     retrieval_hit_rate = (
         round((retrieval_hits / retrieval_total) * 100, 1) if retrieval_total > 0 else 0.0
     )
+    retrieval_sources = {
+        "meko_hits": 0,
+        "postgres_fallback_hits": 0,
+        "meko_searches": 0,
+        "knowledge_base_hits": 0,
+        "first_time_tickets": 0,
+        "repeat_tickets": 0,
+    }
+    for activity in retrieval_activities:
+        details = activity.details if isinstance(activity.details, dict) else {}
+        source = details.get("memory_source")
+        retrieval_sources["meko_hits"] += int(source in {"meko_memory", "meko_shared_knowledge"})
+        retrieval_sources["postgres_fallback_hits"] += int(source == "postgres_fallback")
+        retrieval_sources["meko_searches"] += int(details.get("meko_status") in {"available", "unavailable"})
+        retrieval_sources["knowledge_base_hits"] += int(details.get("knowledge_base_hits") or 0)
+        repeated = source in {"meko_memory", "meko_shared_knowledge", "postgres_fallback"}
+        retrieval_sources["repeat_tickets"] += int(repeated)
+        retrieval_sources["first_time_tickets"] += int(not repeated)
 
     recent_tickets_rows = (
         ticket_query.order_by(Ticket.id.desc()).limit(5).all()
@@ -1687,6 +1966,7 @@ def get_dashboard_stats(
             "total_searches": retrieval_total,
             "hits": retrieval_hits,
             "hit_rate_percent": retrieval_hit_rate,
+            **retrieval_sources,
         },
         "distributions": {
             "categories": category_dist,

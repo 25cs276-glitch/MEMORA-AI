@@ -110,7 +110,11 @@ export default function ReviewCenterPage({
 
       setStatusMessage(
         action === "accepted"
-          ? `${data.message} (Memory #${data.memory_id})`
+          ? `${data.message} (Memory #${data.memory_id}${
+              data.meko_write_status
+                ? `; Meko write ${data.meko_write_status}`
+                : ""
+            })`
           : data.message
       );
       setRejectionReason("");

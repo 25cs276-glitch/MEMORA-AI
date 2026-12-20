@@ -1,4 +1,8 @@
 import time
+from types import SimpleNamespace
+from uuid import uuid4
+
+from integrations.meko_client import MekoMCPClient, MekoUnavailable, extract_search_hits
 
 
 class MEMORAOrchestrator:
@@ -10,11 +14,129 @@ class MEMORAOrchestrator:
         memory_retrieval_agent,
         solution_agent,
         verification_agent,
+        meko_client=None,
+        meko_memory_threshold: float = 0.75,
     ):
         self.ticket_analysis_agent = ticket_analysis_agent
         self.memory_retrieval_agent = memory_retrieval_agent
         self.solution_agent = solution_agent
         self.verification_agent = verification_agent
+        self.meko_client = meko_client or MekoMCPClient()
+        self.meko_memory_threshold = meko_memory_threshold
+
+    def _retrieve_primary_then_fallback(self, ticket_text, db, category, meko_query=None):
+        """Search Meko first and use verified PostgreSQL memories as fallback."""
+        meko_state, meko_error = "disabled", None
+        context_hits, knowledge_hits = [], []
+        search_text = meko_query or ticket_text
+        conversation_id = str(uuid4())
+        if self.meko_client.settings.configured:
+            try:
+                context = self.meko_client.context_search(
+                    search_text,
+                    conversation_id=conversation_id,
+                )
+                meko_state = "available"
+                context_hits = extract_search_hits(context, "memory")
+                if self.meko_client.settings.search_knowledge_base:
+                    try:
+                        kb = self.meko_client.knowledgebase_search(
+                            search_text,
+                            conversation_id=conversation_id,
+                        )
+                        knowledge_hits = extract_search_hits(kb, "knowledge_base")
+                    except MekoUnavailable as exc:
+                        meko_error = f"Knowledge base search failed ({type(exc).__name__})."
+            except MekoUnavailable as exc:
+                meko_state, meko_error = "unavailable", str(exc)
+
+        category_norm = (category or "").strip().casefold()
+        def first_approved(hits):
+            """Reuse the first MEMORA-approved hit Meko already ranked as relevant.
+
+            Cosine similarity is a safety gate when Meko supplies
+            `raw_similarity_score`. A verified MEMORA memory without cosine is
+            still reusable because it already passed human review; the missing
+            numeric score is recorded, not invented.
+            """
+            for hit in hits:
+                metadata = hit.get("metadata") or {}
+                hit_category = str(metadata.get("category") or "").strip().casefold()
+                if not (hit.get("verified") is True and hit.get("solution")):
+                    continue
+                if category_norm and hit_category and hit_category != category_norm:
+                    continue
+                cosine = None
+                try:
+                    if hit.get("score") is not None:
+                        cosine = float(hit.get("score"))
+                except (TypeError, ValueError):
+                    cosine = None
+                if cosine is not None and cosine < self.meko_memory_threshold:
+                    continue
+                return hit, cosine
+            return None, None
+
+        selected, cosine = first_approved(context_hits)
+        if selected is None and meko_state == "available":
+            # context_search can omit a source bucket or surface only unrelated
+            # context. Search the memory source directly, including promoted
+            # memories, before concluding that PostgreSQL fallback is needed.
+            try:
+                direct = self.meko_client.memory_search(
+                    search_text,
+                    conversation_id=conversation_id,
+                )
+                direct_hits = extract_search_hits(direct, "memory")
+                context_hits.extend(direct_hits)
+                selected, cosine = first_approved(direct_hits)
+            except MekoUnavailable as exc:
+                meko_error = f"Memory search failed ({type(exc).__name__})."
+
+        if selected is not None:
+            # Keep Meko's returned relevance ordering; raw similarity is only
+            # a safety threshold and does not replace Meko's composite ranking.
+            hit = selected
+            score = cosine
+            memory = SimpleNamespace(
+                id=str(hit.get("id") or "meko-memory"),
+                title=hit.get("title") or "Approved Meko memory",
+                problem_pattern=hit.get("problem_pattern") or "",
+                category=(hit.get("metadata") or {}).get("category") or category,
+                solution=hit["solution"],
+                verified=True,
+                memory_source=(
+                    "meko_shared_knowledge" if hit.get("shared")
+                    else "meko_memory"
+                ),
+            )
+            source = memory.memory_source
+            return {
+                "memory": memory, "similarity_score": score, "memory_found": True,
+                "reason": (
+                    "Approved Meko memory retrieved."
+                    if score is not None
+                    else "Approved Meko memory retrieved; Meko did not supply cosine similarity."
+                ),
+                "candidates_evaluated": len(context_hits),
+                "memory_source": source, "meko_status": meko_state,
+                "meko_error": meko_error, "knowledge_base_hits": len(knowledge_hits),
+                "knowledge_context": [item.get("text", "") for item in knowledge_hits[:3]],
+                "local_fallback_used": False,
+                "similarity_score_kind": "cosine" if score is not None else "meko_ranked_verified",
+            }
+
+        result = self.memory_retrieval_agent.retrieve_memory(
+            ticket_text=ticket_text, db=db, category=category
+        )
+        result.update({
+            "memory_source": "postgres_fallback" if result.get("memory") else "none",
+            "meko_status": meko_state, "meko_error": meko_error,
+            "knowledge_base_hits": len(knowledge_hits),
+            "knowledge_context": [hit.get("text", "") for hit in knowledge_hits[:3]],
+            "local_fallback_used": True,
+        })
+        return result
 
     def _run_stage(self, agent_name: str, action: str, fn, *args, **kwargs):
         """Execute one pipeline stage with timing and structured error capture."""
@@ -100,8 +222,15 @@ class MEMORAOrchestrator:
         retrieval_result, retrieval_meta = self._run_stage(
             "Memory Retrieval Agent",
             "memory_retrieval_completed",
-            self.memory_retrieval_agent.retrieve_memory,
-            **retrieval_kwargs,
+            self._retrieve_primary_then_fallback,
+            ticket_text=ticket_text,
+            db=db,
+            category=analysis_result.get("category"),
+            meko_query=(
+                f"Title: {title}\n"
+                f"Category: {analysis_result.get('category') or category}\n"
+                f"Problem: {description}"
+            ),
         )
         if retrieval_result is None:
             retrieval_result = {
@@ -115,23 +244,39 @@ class MEMORAOrchestrator:
         similarity_score = retrieval_result.get("similarity_score", 0.0)
         retrieval_details = {
             "memory_found": matched_memory is not None,
-            "matched_memory_id": matched_memory.id if matched_memory else None,
+            "matched_memory_id": matched_memory.id if matched_memory and isinstance(matched_memory.id, int) else None,
+            "meko_memory_id": matched_memory.id if matched_memory and getattr(matched_memory, "memory_source", None) in {"meko_memory", "meko_shared_knowledge"} else None,
             "matched_memory_title": matched_memory.title if matched_memory else None,
             "similarity_score": similarity_score,
             "reason": retrieval_result.get("reason"),
             "candidates_evaluated": retrieval_result.get("candidates_evaluated"),
+            "memory_source": retrieval_result.get("memory_source", "postgres_fallback" if matched_memory else "none"),
+            "meko_status": retrieval_result.get("meko_status", "disabled"),
+            "meko_error": retrieval_result.get("meko_error"),
+            "knowledge_base_hits": retrieval_result.get("knowledge_base_hits", 0),
+            "local_fallback_used": retrieval_result.get("local_fallback_used", True),
+            "similarity_score_kind": retrieval_result.get("similarity_score_kind"),
         }
         agent_runs.append({**retrieval_meta, "details": retrieval_details})
 
         # STEP 3: Generate or retrieve solution
+        solution_kwargs = {
+            "title": title,
+            "description": description,
+            "category": analysis_result["category"],
+            "retrieved_memory": matched_memory,
+        }
+        try:
+            import inspect as _inspect
+            if "knowledge_context" in _inspect.signature(self.solution_agent.generate_solution).parameters:
+                solution_kwargs["knowledge_context"] = retrieval_result.get("knowledge_context") or []
+        except (TypeError, ValueError):
+            pass
         solution_result, solution_meta = self._run_stage(
             "Solution Agent",
             "solution_generated",
             self.solution_agent.generate_solution,
-            title=title,
-            description=description,
-            category=analysis_result["category"],
-            retrieved_memory=matched_memory,
+            **solution_kwargs,
         )
         if solution_result is None:
             solution_result = {
@@ -180,8 +325,13 @@ class MEMORAOrchestrator:
         return {
             "ticket_analysis": analysis_result,
             "memory_found": matched_memory is not None,
-            "matched_memory_id": matched_memory.id if matched_memory else None,
+            "matched_memory_id": matched_memory.id if matched_memory and isinstance(matched_memory.id, int) else None,
+            "meko_memory_id": matched_memory.id if matched_memory and getattr(matched_memory, "memory_source", None) in {"meko_memory", "meko_shared_knowledge"} else None,
             "matched_memory_title": matched_memory.title if matched_memory else None,
+            "memory_source": retrieval_result.get("memory_source", "postgres_fallback" if matched_memory else "none"),
+            "meko_status": retrieval_result.get("meko_status", "disabled"),
+            "knowledge_base_hits": retrieval_result.get("knowledge_base_hits", 0),
+            "local_fallback_used": retrieval_result.get("local_fallback_used", True),
             "similarity_score": similarity_score,
             "solution_details": solution_result,
             "suggested_solution": solution_result["solution"],

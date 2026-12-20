@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.sql import func
 
@@ -196,6 +197,32 @@ class SecurityAuditLog(Base):
     status = Column(String(30), nullable=False)
     details = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class MekoMemoryOutbox(Base):
+    """Transactional queue for approved learning writes to Meko Cloud."""
+
+    __tablename__ = "meko_memory_outbox"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_meko_memory_outbox_idempotency_key"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    idempotency_key = Column(String(160), nullable=False)
+    ticket_id = Column(Integer, ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False, index=True)
+    memory_id = Column(Integer, ForeignKey("collective_memories.id", ondelete="SET NULL"), nullable=True)
+    actor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    memory_text = Column(Text, nullable=False)
+    metadata_json = Column(JSON, nullable=False, default=dict)
+    operation = Column(String(20), nullable=False, default="add")
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    meko_memory_id = Column(String(255), nullable=True)
+    shared = Column(Boolean, nullable=False, default=False)
+    last_error = Column(Text, nullable=True)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
 Index("ix_tickets_status_category", Ticket.status, Ticket.category)
