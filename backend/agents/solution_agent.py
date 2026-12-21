@@ -81,6 +81,8 @@ class SolutionAgent:
         return attempted
 
     def call_ollama(self, system_prompt: str, prompt: str) -> str:
+        if os.getenv("MEMORA_OLLAMA_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
+            raise ConnectionError("Ollama is disabled for this deployment.")
         payload = {
             "model": self.model,
             "system": system_prompt,

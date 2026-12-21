@@ -14,7 +14,6 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 from pydantic import BaseModel, Field
-from sentence_transformers import SentenceTransformer
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 from database import SessionLocal
@@ -68,6 +67,7 @@ logging.basicConfig(
 logger = logging.getLogger("memora.api")
 
 DUPLICATE_PROBLEM_THRESHOLD = 0.85
+EMBEDDINGS_ENABLED = os.getenv("MEMORA_EMBEDDINGS_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 EMBEDDING_MODEL_NAME = os.getenv(
     "EMBEDDING_MODEL",
     "sentence-transformers/all-MiniLM-L6-v2",
@@ -80,8 +80,11 @@ _embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
 _embedding_cache_lock = threading.Lock()
 
 
-def get_embedding_model() -> SentenceTransformer:
-    """Lazily load and cache the SentenceTransformer model once."""
+def get_embedding_model():
+    """Lazily load and cache SentenceTransformer only when embeddings are enabled."""
+    if not EMBEDDINGS_ENABLED:
+        raise RuntimeError("Sentence Transformer embeddings are disabled in this deployment.")
+    from sentence_transformers import SentenceTransformer
     global _embedding_model
     if _embedding_model is None:
         with _embedding_model_lock:
@@ -92,8 +95,10 @@ def get_embedding_model() -> SentenceTransformer:
     return _embedding_model
 
 
-def generate_embedding(text_content: str) -> list[float]:
-    """Generate and LRU-cache a normalized sentence embedding."""
+def generate_embedding(text_content: str) -> list[float] | None:
+    """Generate an embedding when enabled; otherwise return None."""
+    if not EMBEDDINGS_ENABLED:
+        return None
     normalized = MemoryRetrievalAgent.normalize_text(text_content)
     with _embedding_cache_lock:
         cached = _embedding_cache.get(normalized)
@@ -114,6 +119,8 @@ def generate_embedding(text_content: str) -> list[float]:
 
 def calculate_similarity(embedding1, embedding2) -> float:
     """Compute cosine similarity safely between two normalized embedding vectors."""
+    if embedding1 is None or embedding2 is None:
+        raise ValueError("Embedding is unavailable.")
     vector1 = np.array(embedding1, dtype=np.float32)
     vector2 = np.array(embedding2, dtype=np.float32)
 
@@ -160,7 +167,7 @@ orchestrator = MEMORAOrchestrator(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Warm the embedding model; schema changes are an explicit operator action."""
-    if os.getenv("MEMORA_SKIP_MODEL_WARMUP", "0") != "1":
+    if EMBEDDINGS_ENABLED and os.getenv("MEMORA_SKIP_MODEL_WARMUP", "0") != "1":
         def _warmup_model():
             try:
                 get_embedding_model()
@@ -439,6 +446,8 @@ def _serialize_activity(activity: AgentActivity) -> dict:
 
 
 def _check_ollama_status() -> dict:
+    if os.getenv("MEMORA_OLLAMA_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
+        return {"reachable": False, "enabled": False, "model": solution_agent.model}
     tags_url = solution_agent.ollama_url.replace("/api/generate", "/api/tags")
     tags_url = tags_url.replace("://localhost:", "://127.0.0.1:")
     try:
@@ -468,12 +477,12 @@ def api_status():
     return {
         "application": "MEMORA AI",
         "backend": "connected",
-        "embedding_model": "all-MiniLM-L6-v2",
+        "embedding_model": EMBEDDING_MODEL_NAME if EMBEDDINGS_ENABLED else None,
         "generation_model": solution_agent.model,
         "ollama": _check_ollama_status(),
         "memory_provider": {
             "primary": "Meko",
-            "fallback": "PostgreSQL CollectiveMemory",
+            "fallback": "PostgreSQL CollectiveMemory" if EMBEDDINGS_ENABLED else None,
             **meko_settings.public_status(),
         },
         "message": "MEMORA AI is ready!",
@@ -1260,7 +1269,7 @@ def create_memory(
             "category": new_memory.category,
             "verified": new_memory.verified,
             "has_embedding": new_memory.embedding is not None,
-            "embedding_dimensions": len(memory_embedding),
+            "embedding_dimensions": len(memory_embedding) if memory_embedding is not None else 0,
         }
     except HTTPException:
         db.rollback()
@@ -1349,6 +1358,12 @@ def search_memories(
                     return primary_results[:limit]
             except MekoUnavailable as exc:
                 logger.info("Meko Memory Center search unavailable (%s); using PostgreSQL fallback.", type(exc).__name__)
+
+        if not EMBEDDINGS_ENABLED:
+            logger.info(
+                "Meko returned no verified result; PostgreSQL semantic fallback is disabled."
+            )
+            return []
 
         query_embedding = generate_embedding(query)
         memories = (
