@@ -1,4 +1,4 @@
-import { getActivityColor, getStatusLabel } from "../constants";
+import { getActivityColor, getStatusLabel, isStaffRole } from "../constants";
 
 function DistributionBars({ title, subtitle, data }) {
   const entries = Object.entries(data || {}).sort((a, b) => b[1] - a[1]);
@@ -39,13 +39,16 @@ function DistributionBars({ title, subtitle, data }) {
 }
 
 export default function DashboardPage({
+  currentUser,
   stats,
   mekoStatus,
   loading,
   error,
+  onRefresh,
   onNavigate,
   onInspectTicket,
 }) {
+  const isStaff = isStaffRole(currentUser?.role);
   const tickets = stats?.tickets || {};
   const memories = stats?.memories || {};
   const retrieval = stats?.retrieval || {};
@@ -63,7 +66,17 @@ export default function DashboardPage({
             Real-time ticket metrics, collective memory reuse, and agent telemetry.
           </p>
         </div>
-        <div className="topbar-actions">
+        <div className="topbar-actions row-actions">
+          {onRefresh && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={onRefresh}
+              disabled={loading}
+            >
+              {loading ? "Refreshing..." : "↻ Refresh"}
+            </button>
+          )}
           <button
             type="button"
             className="primary-button"
@@ -109,52 +122,56 @@ export default function DashboardPage({
             </div>
           </section>
 
-          <section className="stats-grid" aria-label="Meko memory integration">
-            <div className="stat-card">
-              <p>Primary Memory Provider</p>
-              <h2>Meko</h2>
-              <span>
-                {mekoStatus?.connection?.connected === true
-                  ? "Connected"
-                  : mekoStatus?.configured
-                    ? "Configured; connection not confirmed"
-                    : "Not configured"}
-              </span>
-            </div>
-            <div className="stat-card">
-              <p>Meko Memory Reuse</p>
-              <h2>{retrieval.meko_hits ?? 0}</h2>
-              <span>Approved Meko memories reused</span>
-            </div>
-            <div className="stat-card">
-              <p>PostgreSQL Fallback</p>
-              <h2>{retrieval.postgres_fallback_hits ?? 0}</h2>
-              <span>Legacy verified memory matches</span>
-            </div>
-            <div className="stat-card">
-              <p>Pending Meko Writes</p>
-              <h2>{mekoStatus?.queue?.available ? mekoStatus.queue.pending + mekoStatus.queue.retry : "—"}</h2>
-              <span>
-                {mekoStatus?.queue?.available
-                  ? `${mekoStatus.queue.failed} failed · ${mekoStatus.queue.shared} shared`
-                  : "Outbox migration required or unavailable"}
-              </span>
-            </div>
-            <div className="stat-card">
-              <p>First-time Tickets</p>
-              <h2>{retrieval.first_time_tickets ?? 0}</h2>
-              <span>No verified Meko or legacy-memory reuse</span>
-            </div>
-            <div className="stat-card">
-              <p>Repeat Tickets</p>
-              <h2>{retrieval.repeat_tickets ?? 0}</h2>
-              <span>Meko memory, shared knowledge or legacy fallback reused</span>
-            </div>
-          </section>
-          {mekoStatus?.connection?.error && (
-            <div className="alert alert-error" role="status">
-              Meko connection check failed: {mekoStatus.connection.error}
-            </div>
+          {isStaff && (
+            <>
+              <section className="stats-grid" aria-label="Meko memory integration">
+                <div className="stat-card">
+                  <p>Primary Memory Provider</p>
+                  <h2>Meko</h2>
+                  <span>
+                    {mekoStatus?.connection?.discoverable === true
+                      ? "Connected"
+                      : mekoStatus?.configured
+                        ? "Configured; connection not confirmed"
+                        : "Not configured"}
+                  </span>
+                </div>
+                <div className="stat-card">
+                  <p>Meko Memory Reuse</p>
+                  <h2>{retrieval.meko_hits ?? 0}</h2>
+                  <span>Approved Meko memories reused</span>
+                </div>
+                <div className="stat-card">
+                  <p>PostgreSQL Fallback</p>
+                  <h2>{retrieval.postgres_fallback_hits ?? 0}</h2>
+                  <span>Legacy verified memory matches</span>
+                </div>
+                <div className="stat-card">
+                  <p>Pending Meko Writes</p>
+                  <h2>{mekoStatus?.queue?.available ? mekoStatus.queue.pending + mekoStatus.queue.retry : "—"}</h2>
+                  <span>
+                    {mekoStatus?.queue?.available
+                      ? `${mekoStatus.queue.failed} failed · ${mekoStatus.queue.shared} shared`
+                      : "Outbox migration required or unavailable"}
+                  </span>
+                </div>
+                <div className="stat-card">
+                  <p>First-time Tickets</p>
+                  <h2>{retrieval.first_time_tickets ?? 0}</h2>
+                  <span>No verified Meko or legacy-memory reuse</span>
+                </div>
+                <div className="stat-card">
+                  <p>Repeat Tickets</p>
+                  <h2>{retrieval.repeat_tickets ?? 0}</h2>
+                  <span>Meko memory, shared knowledge or legacy fallback reused</span>
+                </div>
+              </section>
+              {mekoStatus?.connection?.error && (
+                <div className="alert alert-error" role="status">
+                  Meko connection check failed: {mekoStatus.connection.error}
+                </div>
+              )}
+            </>
           )}
 
           <section className="stats-grid">

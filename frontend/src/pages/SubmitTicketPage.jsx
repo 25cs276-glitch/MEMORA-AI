@@ -6,6 +6,7 @@ import {
   getStatusLabel,
   getMemorySourceLabel,
   isReviewerRole,
+  isStaffRole,
 } from "../constants";
 
 const PIPELINE_STAGES = [
@@ -59,6 +60,22 @@ export default function SubmitTicketPage({
   const analysis = result?.ticket_analysis;
   const verification = result?.verification;
   const canReview = isReviewerRole(currentUser?.role);
+  const isStaff = isStaffRole(currentUser?.role);
+
+  const matchLabel = () => {
+    if (result?.similarity_score_kind === "postgres_exact_match") {
+      return "Exact verified match";
+    }
+    if (result?.similarity_score_kind === "postgres_text_rank") {
+      return result?.text_search_rank != null
+        ? `Lexical rank ${Number(result.text_search_rank).toFixed(2)}`
+        : "Lexical match";
+    }
+    if (result?.similarity_score != null) {
+      return `${(Number(result.similarity_score) * 100).toFixed(1)}%`;
+    }
+    return "Not supplied";
+  };
 
   return (
     <>
@@ -205,17 +222,15 @@ export default function SubmitTicketPage({
                 {getMemorySourceLabel(result.memory_source)}
               </strong>
             </div>
+            {isStaff && (
+              <div>
+                <span>Meko Status</span>
+                <strong>{result.meko_status || "disabled"}</strong>
+              </div>
+            )}
             <div>
-              <span>Meko Status</span>
-              <strong>{result.meko_status || "disabled"}</strong>
-            </div>
-            <div>
-              <span>Memory Similarity</span>
-              <strong>
-                {result.similarity_score != null
-                  ? `${(Number(result.similarity_score) * 100).toFixed(1)}%`
-                  : "Not supplied"}
-              </strong>
+              <span>Memory Match</span>
+              <strong>{matchLabel()}</strong>
             </div>
             <div>
               <span>Pipeline Time</span>

@@ -193,14 +193,22 @@ def require_roles(*allowed_roles: str):
 class SlidingWindowRateLimiter:
     """Thread-safe in-memory sliding-window rate limiter per client key."""
 
-    def __init__(self):
+    def __init__(self, max_keys: int = 10_000):
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._max_keys = max_keys
 
     def check(self, key: str, max_requests: int, window_seconds: int) -> None:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if key not in self._hits and len(self._hits) >= self._max_keys:
+                stale = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+                for k in stale:
+                    del self._hits[k]
+                if len(self._hits) >= self._max_keys:
+                    oldest_key = next(iter(self._hits))
+                    del self._hits[oldest_key]
             bucket = self._hits[key]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
@@ -219,11 +227,20 @@ class SlidingWindowRateLimiter:
 rate_limiter = SlidingWindowRateLimiter()
 
 
+def _client_identity(request: Request) -> str:
+    if os.getenv("MEMORA_TRUST_PROXY_HEADERS", "false").strip().lower() in {"1", "true", "yes", "on"}:
+        forwarded = request.headers.get("x-forwarded-for", "").strip()
+        if forwarded:
+            # Use the right-most proxy-appended hop when running behind a trusted reverse proxy.
+            return forwarded.split(",")[-1].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
 def enforce_rate_limit(scope: str, max_requests: int, window_seconds: int = 60):
     """Dependency factory to rate limit requests by client host and scope."""
 
     def _limiter(request: Request) -> None:
-        client_host = request.client.host if request.client else "unknown"
+        client_host = _client_identity(request)
         rate_limiter.check(f"{scope}:{client_host}", max_requests, window_seconds)
 
     return _limiter

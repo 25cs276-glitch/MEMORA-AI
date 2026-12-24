@@ -1,8 +1,8 @@
-# MEMORA AI — Technical Documentation
+# MEMORA AI — Technical & Hackathon Documentation
 
 ## 1. Project Abstract
 
-**MEMORA AI (Collective Intelligence for AI Support)** is an enterprise and campus IT helpdesk platform designed to solve recurring technical issues through verified collective memory. Meko Cloud is the primary AI memory provider for context and Knowledge Base retrieval; existing PostgreSQL CollectiveMemory records remain preserved as fallback. PostgreSQL remains the operational store. The four agents classify issues, retrieve approved context, generate with local `Ollama` (`qwen2.5:3b`) when needed, verify recommendations, and queue human-approved learning for Meko.
+**MEMORA AI (Collective Intelligence for AI Support)** is an enterprise and campus IT helpdesk platform designed to solve recurring technical issues through verified collective memory. It supports Meko Cloud as an optional primary remote provider alongside PostgreSQL/Neon operational storage, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2` ONNX) semantic embeddings, PostgreSQL full-text lexical fallback when embeddings are unavailable, and local/private Ollama (`qwen2.5:3b`) inference. Four specialized agents classify issues, retrieve approved memories, generate validated solutions when needed, verify provenance, and require human reviewer approval before new knowledge is stored.
 
 ---
 
@@ -15,11 +15,13 @@ Traditional IT helpdesks and generic AI chatbots suffer from three major limitat
 
 ---
 
-## 3. Proposed Solution
+## 3. Proposed Solution & Innovation
 
-MEMORA AI combines a coordinated multi-agent Python backend, Meko-first retrieval, PostgreSQL operational state with preserved legacy-memory fallback, local open-source LLM inference (`Ollama`), role-based human review, and non-destructive memory auditing:
+MEMORA AI combines a coordinated multi-agent Python backend, three-tier verified memory retrieval, local open-source LLM inference (`Ollama`), role-based human review, and non-destructive memory auditing:
 - **Every approved solution becomes reusable intelligence for future tickets.**
-- **AI-generated solutions are never auto-trusted** (`VerificationAgent` enforces `needs_human_review` for all LLM/fallback outputs).
+- **AI-generated solutions are never auto-trusted** (`VerificationAgent` enforces `needs_human_review` for all LLM/fallback outputs and uncalibrated lexical rank matches).
+- **Cloud-resilient lexical intelligence:** Even when vector embeddings are disabled (`MEMORA_EMBEDDINGS_ENABLED=false`), exact repeated tickets reuse verified solutions while strict lexical guards prevent confusing distinct error codes, ports, commands, flags, or negations.
+- **Conflicting solution protection:** Concurrent and duplicate memory creation is serialized via PostgreSQL advisory locks (`pg_advisory_xact_lock`) and requires explicit reviewer confirmation (`409` conflict flow) before creating distinct or conflicting memories.
 - **Human reviewers retain full control** to edit, approve, or reject solutions with full attribution and revision history.
 
 ---
@@ -28,16 +30,16 @@ MEMORA AI combines a coordinated multi-agent Python backend, Meko-first retrieva
 
 ```mermaid
 flowchart LR
-    UI["React + Vite Frontend (7 Pages)"] -->|JWT HTTPS/HTTP| API["FastAPI REST API & RBAC"]
+    UI["React + Vite Frontend (7 Pages, Vercel)"] -->|JWT HTTPS| API["FastAPI REST API & RBAC (Render)"]
     API --> Orch["MEMORA Orchestrator"]
     Orch --> A1["1. Ticket Analysis Agent"]
     Orch --> A2["2. Memory Retrieval Agent"]
     Orch --> A3["3. Solution Agent"]
     Orch --> A4["4. Verification Agent"]
-    A2 -->|Primary context_search| MK["Meko Cloud MCP"]
-    A2 -->|Fallback only| PG[("PostgreSQL operational data + legacy memories")]
-    A2 <-->|Local embedding fallback| ST["all-MiniLM-L6-v2"]
-    A3 <-->|Local Inference| OL["Ollama (qwen2.5:3b)"]
+    A2 -->|Optional Primary| MK["Meko Cloud MCP"]
+    A2 -->|Vector or Lexical Fallback| PG[("PostgreSQL / Neon")]
+    A2 <-->|ONNX 384-d Embeddings| FE["FastEmbed (all-MiniLM-L6-v2)"]
+    A1 & A3 <-->|Local or Private HTTPS Proxy| OL["Ollama (qwen2.5:3b)"]
     API <-->|Operational records, audit, outbox| PG
     PG -->|Approved learning outbox| MK
 ```
@@ -48,14 +50,14 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    T["Ticket Title, Description, Category, Priority"] --> TAA["Ticket Analysis Agent"]
+    T["Ticket Title, Description, Category, Priority"] --> TAA["Ticket Analysis Agent (Rules + optional Ollama JSON)"]
     TAA -->|"Category, Priority, Entities, Symptoms"| MRA["Memory Retrieval Agent"]
-    MRA -->|"Verified Memories >= 0.75"| SA["Solution Agent"]
-    MRA -->|"No Match (< 0.75)"| SA
+    MRA -->|"Meko Approved OR Cosine >= 0.75 OR Exact Lexical Match"| SA["Solution Agent"]
+    MRA -->|"No Match / Conflict"| SA
     SA -->|"Memory Reuse OR Validated Ollama OR Human Fallback"| VA["Verification Agent"]
-    VA -->|"Memory Used & Score >= 0.78"| REC["Recommended Solution (Open)"]
-    VA -->|"Generated / Low Similarity / Fallback"| REV["Needs Human Review"]
-    REV -->|"Reviewer Approves / Edits"| CM["Create or Update Verified Memory + MemoryAudit"]
+    VA -->|"Verified Memory >= 0.78 / Meko / Exact Match"| REC["Recommended Solution (Open)"]
+    VA -->|"Generated / Text Rank / Low Similarity / Fallback"| REV["Needs Human Review"]
+    REV -->|"Reviewer Approves / Edits"| CM["Create or Reuse Verified Memory + MemoryAudit"]
     REV -->|"Reviewer Rejects"| REJ["Record Rejection Reason (No Memory Stored)"]
 ```
 
@@ -212,8 +214,15 @@ See [README.md](../README.md) for exact Windows setup, migration, backup, and re
 
 ## 11. Testing Report
 
-### Automated Test Suite (`pytest tests -v`)
-- **27/27 tests passed** in the Phase 5 regression run (2026-12-16), across unit, RBAC security, transaction rollback, and pipeline integration tests (`backend/tests/`). This is an executed result for that run, not a claim that tests were rerun for every documentation change.
+### Automated Test Suite (`pytest`)
+- **Latest consolidated release validation (2026-12-24, targeted batches across `memora-final-consolidation`):**
+  - Offline/unit/privacy/Ollama/E2E/Meko-reconciliation batch (`MEKO_ENABLED=false`, `-k "not postgres"`): **105 passed, 3 deselected, 0 failed, 0 warnings**.
+  - Meko MCP integration & lifecycle (`test_meko_integration.py`, `test_meko_memory_lifecycle.py`, `-W error::DeprecationWarning`): **19 passed, 0 warnings**.
+  - FastEmbed ONNX & cloud-mode fallback (`test_fastembed.py`, `test_cloud_mode.py`): **10 passed, 0 failed**.
+  - API integration & duplicate-memory checks (`test_api_integration.py`, `test_duplicate_memory.py`): **14 passed** in prior security/integration batch (`37 passed` total with `test_security_audit.py` and `test_meko_*`).
+  - Opt-in native PostgreSQL full-text search & outbox worker concurrency (`memora_text_search_test`): **8 passed** (`7` in `test_text_memory_postgres.py` + `1` in `test_meko_reconciliation.py`).
+  - Frontend (`frontend/`): `oxlint` (**0 warnings, 0 errors**), `node --test tests/*.test.mjs` (**17 passed, 0 failed**), `vite build` (**succeeded**, 733ms).
+  - Unverified/skipped in this run: `test_postgres_bootstrap_concurrency.py` skipped (requires empty `memora_ai_test`); single-process full `pytest backend/tests` stalled on `test_api_integration.py::test_rbac_and_backend_verification_enforcement` when `backend/.env` left live `MEKO_ENABLED=true` active during `TestClient` lifespan/network calls.
 
 ### Retrieval & Classification Benchmark (`experiments/evaluate_pipeline.py`)
 The recorded prior run used the then-current `dataset/it_helpdesk_eval.json` (**10 verified college IT memories, 24 labelled evaluation tickets: 15 positive paraphrase matches, 9 novel negatives**) using real `sentence-transformers/all-MiniLM-L6-v2` embeddings at retrieval threshold `0.75`:
@@ -231,20 +240,34 @@ The benchmark does **not** run Ollama or the Solution Agent; its processing time
 
 ---
 
-## 12. Known Limitations
+## 12. Security, Real-World Applications & Future Scope
 
-1. Rate limiting uses an in-memory sliding window (`SlidingWindowRateLimiter`), suitable for single-process local deployment (not multi-node distributed deployment).
-2. Semantic memory retrieval scans verified rows in Python (`O(N)` cosine similarity), which is fast for hundreds/thousands of memories but would benefit from `pgvector` indexing at 100k+ scale.
-3. Initial Ollama cold-start generation can take 10–40 seconds depending on local CPU/GPU hardware.
+### Security Controls
+- Bcrypt password hashing (`rounds=12`) and HS256 JWT authentication with configurable expiry (`MEMORA_JWT_EXPIRE_MINUTES`).
+- Role-based access control across 4 roles (`Administrator`, `Reviewer`, `Support Agent`, `Regular User`).
+- Strict customer isolation: `Regular User` accounts can read/update only their own tickets, cannot view unverified memories, and receive redacted payloads without internal rejection reasons, reviewer usernames, internal error strings, or Meko operational metadata.
+- Privacy & PII redaction (`backend/privacy.py`): blocks accidental publication of customer PII or credentials (`email`, `phone`, `credential`, `token`, `api_key`, `ssn`, `personal_id`, `private_key`, `connection_string`) in human-approved solutions, redacts sensitive data before persisting `CollectiveMemory` or transmitting to Meko Cloud, and masks originating ticket titles and descriptions in customer-facing shared memory endpoints.
+- Security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on `/api/*`).
+- Advisory-locked first-admin bootstrap and duplicate-memory creation (`pg_advisory_xact_lock`).
+
+### Real-World Applications
+- University and college IT helpdesks (campus Wi-Fi, LMS/SSO login, lab software, classroom AV).
+- Enterprise internal IT service desks (VPN, email client, hardware triage, onboarding).
+- Managed service providers (MSPs) requiring audited human sign-off before adding troubleshooting steps to shared knowledge.
+
+### Known Limitations
+1. Rate limiting uses an in-memory sliding window (`SlidingWindowRateLimiter`), suitable for single-process local/Render deployment (use Redis for multi-worker scaling).
+2. Semantic memory retrieval scans verified rows in Python (`O(N)` cosine similarity), which works for hundreds/thousands of memories but would benefit from `pgvector` indexing at 100k+ scale.
+3. Initial Ollama cold-start generation can take 10–40 seconds depending on CPU/GPU hardware; cloud deployments require an HTTPS private proxy (`scripts/ollama_proxy.py`) or `MEMORA_OLLAMA_ENABLED=false`.
 
 ---
 
-## 13. Future Enhancements
+## 13. Future Scope
 
 1. PostgreSQL `pgvector` HNSW index for sub-millisecond vector search at large scale.
-2. Async background job queue for non-blocking LLM generation notifications.
-3. Automated memory staleness alerts and reviewer confidence decay over time.
-4. SSO / SAML integration for university identity providers.
+2. Async background job queue (e.g., Celery / Dramatiq / arq) for non-blocking LLM generation notifications.
+3. Redis-backed distributed rate limiting for horizontal multi-worker scaling.
+4. Automated memory staleness alerts and SSO / SAML integration for enterprise/university identity providers.
 
 ## 14. Meko Primary Memory Integration Status
 

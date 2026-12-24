@@ -17,6 +17,7 @@ from integrations.meko_client import (
     extract_search_hits,
 )
 from models import MekoMemoryOutbox
+from privacy import redact_sensitive_text
 
 logger = logging.getLogger("memora.meko.outbox")
 
@@ -60,19 +61,23 @@ def enqueue_approved_learning(
         .order_by(MekoMemoryOutbox.id.desc())
         .first()
     )
+    safe_title = redact_sensitive_text(title) or ""
+    safe_problem = redact_sensitive_text(problem_pattern) or ""
+    safe_solution = redact_sensitive_text(solution) or ""
+
     if pending:
         pending.ticket_id = ticket_id
         pending.actor_id = actor_id
         pending.memory_text = (
             f"MEMORA_SOURCE_KEY: {pending.idempotency_key}\n"
-            f"Title: {title}\nCategory: {category or 'Uncategorized'}\n"
-            f"Problem: {problem_pattern}\nApproved solution: {solution}"
+            f"Title: {safe_title}\nCategory: {category or 'Uncategorized'}\n"
+            f"Problem: {safe_problem}\nApproved solution: {safe_solution}"
         )
         pending.metadata_json = {
             "source": "MEMORA-AI", "source_key": pending.idempotency_key,
-            "source_ticket_id": ticket_id, "local_memory_id": memory_id,
-            "category": category, "title": title, "problem_pattern": problem_pattern,
-            "solution": solution,
+            "local_memory_id": memory_id, "from_ticket": True,
+            "category": category, "title": safe_title, "problem_pattern": safe_problem,
+            "solution": safe_solution,
             "memora_verified": True, "review_status": "approved",
         }
         return pending
@@ -92,12 +97,12 @@ def enqueue_approved_learning(
     metadata = {
         "source": "MEMORA-AI",
         "source_key": source_key,
-        "source_ticket_id": ticket_id,
         "local_memory_id": memory_id,
+        "from_ticket": True,
         "category": category,
-        "title": title,
-        "problem_pattern": problem_pattern,
-        "solution": solution,
+        "title": safe_title,
+        "problem_pattern": safe_problem,
+        "solution": safe_solution,
         "memora_verified": True,
         "review_status": "approved",
     }
@@ -108,8 +113,8 @@ def enqueue_approved_learning(
         actor_id=actor_id,
         memory_text=(
             f"MEMORA_SOURCE_KEY: {source_key}\n"
-            f"Title: {title}\nCategory: {category or 'Uncategorized'}\n"
-            f"Problem: {problem_pattern}\nApproved solution: {solution}"
+            f"Title: {safe_title}\nCategory: {category or 'Uncategorized'}\n"
+            f"Problem: {safe_problem}\nApproved solution: {safe_solution}"
         ),
         metadata_json=metadata,
         operation=operation,
@@ -120,18 +125,89 @@ def enqueue_approved_learning(
     return row
 
 
-def _find_marker(payload: Any, source_key: str) -> str | None:
-    """Best-effort reconciliation for the crash-after-remote-write window."""
-    if not isinstance(payload, dict) or payload.get("error") or payload.get("detail"):
-        return None
-    hits = extract_search_hits(payload, "memory")
-    for hit in hits:
-        metadata = hit.get("metadata") or {}
-        haystack = " ".join((str(hit.get("id", "")), str(hit.get("solution", "")),
-                              str(hit.get("source_key", "")), str(metadata)))
-        if source_key in haystack:
-            return str(hit.get("id") or metadata.get("memory_id") or "") or None
+def _response_ok(payload: Any) -> bool:
+    return (isinstance(payload, dict) and not payload.get("error")
+            and not payload.get("detail") and payload.get("success") is not False
+            and payload.get("status") not in ("error", "failed", "failure"))
+
+
+def _identifier(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
     return None
+
+
+def _search_envelope_valid(payload: Any, depth: int = 0) -> bool:
+    if depth > 4 or not _response_ok(payload):
+        return False
+    for key in ("memory", "memories", "results", "matches"):
+        if key in payload:
+            value = payload[key]
+            if isinstance(value, list):
+                return all(isinstance(item, dict) for item in value)
+            return _search_envelope_valid(value, depth + 1)
+    return False
+
+
+def _find_marker(payload: Any, source_key: str) -> str | None:
+    """Reconcile only an exact source key, never text or identifier substrings."""
+    if not _search_envelope_valid(payload):
+        raise MekoUnavailable("Meko memory search did not return a valid result list.")
+    matches = set()
+    for hit in extract_search_hits(payload, "memory"):
+        metadata = hit.get("metadata") or {}
+        key = metadata.get("source_key")
+        marker = hit.get("source_marker")
+        if key is not None and marker is not None and key != marker:
+            if source_key in (key, marker):
+                raise MekoUnavailable("Meko memory source markers disagree.")
+            continue
+        if (key if key is not None else marker) != source_key:
+            continue
+        if metadata.get("source") not in (None, "MEMORA-AI"):
+            raise MekoUnavailable("Meko memory source does not match.")
+        remote_ids = {_identifier(value) for value in hit.get("remote_ids", [])}
+        if len(remote_ids) != 1 or None in remote_ids:
+            raise MekoUnavailable("Meko matching memory has no unambiguous identifier.")
+        matches.update(remote_ids)
+    if len(matches) > 1:
+        raise MekoUnavailable("Multiple Meko memories have the same source key.")
+    return next(iter(matches), None)
+
+
+def _confirmed_memory_id(payload: Any) -> str | None:
+    if not _response_ok(payload):
+        return None
+    nested = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
+    if nested and not _response_ok(nested):
+        return None
+    values = [obj[key] for obj in (payload, nested) for key in ("id", "memory_id") if key in obj]
+    ids = {_identifier(value) for value in values}
+    if None in ids:
+        return None
+    return ids.pop() if len(ids) == 1 else None
+
+
+def _confirmed_operation(payload: Any, memory_id: str, operation: str) -> bool:
+    if not _response_ok(payload):
+        return False
+    returned_id = _confirmed_memory_id(payload)
+    if returned_id is not None and returned_id != memory_id:
+        return False
+    # An explicit acknowledgement may omit an ID. A conflicting or malformed
+    # identifier must never be treated as an acknowledgement.
+    if returned_id is None and any(key in payload for key in ("id", "memory_id", "memory")):
+        return False
+    if payload.get("updated" if operation == "update" else "promoted") is False:
+        return False
+    if operation == "promote" and isinstance(payload.get("promoted"), list):
+        return memory_id in {_identifier(value) for value in payload["promoted"]}
+    acknowledged = payload.get("success") is True or payload.get(
+        "updated" if operation == "update" else "promoted"
+    ) is True
+    return acknowledged or (operation == "update" and returned_id == memory_id)
 
 
 def process_one(db: Session, client: MekoMCPClient | None = None) -> bool:
@@ -198,12 +274,16 @@ def process_one(db: Session, client: MekoMCPClient | None = None) -> bool:
         )
         meko_id = _find_marker(prior, source_key)
         if not meko_id:
-            if row.operation == "update" and row.meko_memory_id:
-                client.memory_update(
+            if row.operation == "update":
+                if not row.meko_memory_id:
+                    raise MekoUnavailable("Meko update is missing its target identifier.")
+                result = client.memory_update(
                     row.meko_memory_id,
                     row.memory_text,
                     conversation_id=write_conversation_id,
                 )
+                if not _confirmed_operation(result, row.meko_memory_id, "update"):
+                    raise MekoUnavailable("Meko did not confirm the memory update.")
                 meko_id = row.meko_memory_id
             else:
                 result = client.memory_add(
@@ -214,16 +294,16 @@ def process_one(db: Session, client: MekoMCPClient | None = None) -> bool:
                     local_memory_id=row.memory_id or 0,
                     category=(row.metadata_json or {}).get("category"),
                 )
-                if isinstance(result, dict):
-                    nested = result.get("memory") if isinstance(result.get("memory"), dict) else {}
-                    meko_id = str(result.get("memory_id") or result.get("id") or nested.get("id") or "") or None
+                meko_id = _confirmed_memory_id(result)
 
         if not meko_id:
             raise MekoUnavailable("Meko did not confirm the approved memory identifier.")
 
         shared = False
         if client.settings.promote_approved_memories and meko_id:
-            client.promote([meko_id])
+            result = client.promote([meko_id])
+            if not _confirmed_operation(result, meko_id, "promote"):
+                raise MekoUnavailable("Meko did not confirm memory promotion.")
             shared = True
 
         row.status = "succeeded"

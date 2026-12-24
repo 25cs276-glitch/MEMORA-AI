@@ -4,7 +4,6 @@ import sys
 import time
 
 import numpy as np
-from sentence_transformers import SentenceTransformer
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -18,6 +17,7 @@ from agents.memory_retrieval_agent import MemoryRetrievalAgent  # noqa: E402
 from agents.ticket_analysis_agent import TicketAnalysisAgent  # noqa: E402
 from agents.verification_agent import VerificationAgent  # noqa: E402
 from database import Base  # noqa: E402
+from embeddings import load_model  # noqa: E402
 from models import CollectiveMemory  # noqa: E402
 
 
@@ -25,8 +25,8 @@ def run_evaluation():
     dataset_path = ROOT / "dataset" / "it_helpdesk_eval.json"
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
 
-    print("Loading sentence-transformers/all-MiniLM-L6-v2...")
-    model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+    print("Loading FastEmbed sentence-transformers/all-MiniLM-L6-v2...")
+    model = load_model("sentence-transformers/all-MiniLM-L6-v2", local_only=False)
 
     def generate_embedding(text: str):
         return model.encode(

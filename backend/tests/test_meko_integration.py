@@ -191,14 +191,14 @@ def test_mcp_client_discovers_tools_and_filters_args(monkeypatch):
     @asynccontextmanager
     async def fake_transport(url, **kwargs):
         captured["url"] = url
-        captured["headers"] = kwargs["headers"]
+        captured["headers"] = kwargs["http_client"].headers
         yield object(), object(), None
 
     mcp = ModuleType("mcp")
     mcp.ClientSession = FakeSession
     client_module = ModuleType("mcp.client")
     streamable_module = ModuleType("mcp.client.streamable_http")
-    streamable_module.streamablehttp_client = fake_transport
+    streamable_module.streamable_http_client = fake_transport
     client_module.streamable_http = streamable_module
     mcp.client = client_module
     monkeypatch.setitem(sys.modules, "mcp", mcp)

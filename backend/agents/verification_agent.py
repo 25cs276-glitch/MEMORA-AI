@@ -59,26 +59,38 @@ class VerificationAgent:
         source = solution_result.get("source")
 
         # Step 4: Only relevant verified collective memory can pass automatic verification
-        if memory_used is True and score >= threshold:
-            return {
-                "verified": True,
-                "confidence": round(score * 100, 2),
-                "similarity_score": round(score * 100, 2),
-                "decision": "recommend_solution",
-                "reason": "Solution retrieved from relevant verified collective memory.",
-            }
-        if memory_used is True and source in meko_sources and similarity_score is None:
-            return {
-                "verified": True,
-                "confidence": 90,
-                "similarity_score": None,
-                "decision": "recommend_solution",
-                "reason": (
-                    "Solution retrieved from a human-approved MEMORA memory in Meko. "
-                    "Meko did not supply a cosine similarity score; reuse is authorized "
-                    "by MEMORA approval metadata, not an estimated similarity."
-                ),
-            }
+        if memory_used is True and solution_result.get("requires_investigation") is not True:
+            if score >= threshold:
+                return {
+                    "verified": True,
+                    "confidence": round(score * 100, 2),
+                    "similarity_score": round(score * 100, 2),
+                    "decision": "recommend_solution",
+                    "reason": "Solution retrieved from relevant verified collective memory.",
+                }
+            if source in meko_sources and similarity_score is None:
+                return {
+                    "verified": True,
+                    "confidence": 90,
+                    "similarity_score": None,
+                    "decision": "recommend_solution",
+                    "reason": (
+                        "Solution retrieved from a human-approved MEMORA memory in Meko. "
+                        "Meko did not supply a cosine similarity score; reuse is authorized "
+                        "by MEMORA approval metadata, not an estimated similarity."
+                    ),
+                }
+            if solution_result.get("exact_match") is True and similarity_score is None:
+                return {
+                    "verified": True,
+                    "confidence": 95,
+                    "similarity_score": None,
+                    "decision": "recommend_solution",
+                    "reason": (
+                        "Exact repeated ticket matched a human-verified collective memory "
+                        "(lexical exact match; no embedding similarity score computed)."
+                    ),
+                }
 
         # Step 5: All other solutions (low similarity, Ollama-generated, fallback) require human review
         if memory_used is True:

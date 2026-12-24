@@ -704,6 +704,8 @@
 
   .nav-link {
     white-space: nowrap;
+    flex-shrink: 0;
+    width: auto !important;
     padding: 9px 11px;
   }
 
@@ -1319,6 +1321,47 @@
 
 .admin-user-list {
   margin-top: 20px;
+}
+
+.duplicate-review {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #e3c987;
+  border-radius: 12px;
+  background: #fff9e9;
+  color: #493a1c;
+  overflow-wrap: anywhere;
+}
+
+.duplicate-review h3,
+.duplicate-review h4,
+.duplicate-review p {
+  margin: 0;
+}
+
+.duplicate-candidate {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #e4ddc9;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.duplicate-solution {
+  white-space: pre-wrap;
+}
+
+.duplicate-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.duplicate-confirm input {
+  width: auto;
 }
 
 @media (max-width: 1050px) {

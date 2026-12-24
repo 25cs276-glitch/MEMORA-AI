@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { getStatusLabel, isReviewerRole } from "../constants";
+import DuplicateMemoryReview from "../components/DuplicateMemoryReview";
+import { canSubmitDuplicateReview, duplicateReviewFromError, feedbackPayload,
+  updateDistinctSelection } from "../duplicateReview";
 
 export default function ReviewCenterPage({
   currentUser,
@@ -17,6 +20,41 @@ export default function ReviewCenterPage({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
+  const [duplicateReview, setDuplicateReview] = useState(null);
+  const detailRequest = useRef(0);
+
+  useEffect(() => () => { detailRequest.current += 1; }, []);
+
+  const loadDuplicateDetails = async (review) => {
+    const requestId = ++detailRequest.current;
+    setDuplicateReview({ ...review, loading: true, errors: {} });
+    const results = await Promise.all(review.ids.map(async (id) => {
+      try {
+        const memory = await api.getMemoryDetail(id);
+        if (!memory || memory.id !== id) throw new Error("Memory details unavailable.");
+        return { id, memory };
+      } catch {
+        return { id, error: "Could not load this memory. Retry before confirming." };
+      }
+    }));
+    if (requestId !== detailRequest.current) return;
+    setDuplicateReview((current) => {
+      if (!current) return current;
+      const details = {};
+      const errors = {};
+      for (const result of results) {
+        if (result.memory) details[result.id] = result.memory;
+        else errors[result.id] = result.error;
+      }
+      return { ...current, details, errors, loading: false,
+        confirmedIds: current.confirmedIds.filter((id) => details[id]) };
+    });
+  };
+
+  const clearDuplicateReview = () => {
+    detailRequest.current += 1;
+    setDuplicateReview(null);
+  };
 
   const canApprove = isReviewerRole(currentUser?.role);
 
@@ -76,6 +114,7 @@ export default function ReviewCenterPage({
   }, []);
 
   const handleSelectTicket = (ticket) => {
+    clearDuplicateReview();
     setSelected(ticket);
     setEditedSolution(ticket.suggested_solution || "");
     setRejectionReason("");
@@ -93,6 +132,10 @@ export default function ReviewCenterPage({
       setStatusMessage("Error: Provide a reviewed solution before approving.");
       return;
     }
+    if (action === "accepted" && !canSubmitDuplicateReview(duplicateReview)) {
+      setStatusMessage("Error: Resolve the duplicate-memory review before approving.");
+      return;
+    }
 
     if (action === "rejected" && !rejectionReason.trim()) {
       setStatusMessage("Error: Enter a rejection reason before rejecting.");
@@ -102,11 +145,10 @@ export default function ReviewCenterPage({
     setSubmitting(true);
     setStatusMessage("");
     try {
-      const data = await api.submitFeedback(selected.id, {
-        action,
-        solution_text: action === "accepted" ? editedSolution.trim() : selected.suggested_solution || "",
-        reason: action === "rejected" ? rejectionReason.trim() : null,
-      });
+      const data = await api.submitFeedback(selected.id, feedbackPayload(
+        action, action === "accepted" ? editedSolution : selected.suggested_solution || "",
+        rejectionReason, duplicateReview,
+      ));
 
       setStatusMessage(
         action === "accepted"
@@ -118,10 +160,17 @@ export default function ReviewCenterPage({
           : data.message
       );
       setRejectionReason("");
+      clearDuplicateReview();
       await loadData();
       if (onReviewCompleted) onReviewCompleted();
     } catch (err) {
-      setStatusMessage(`Error: ${err.message}`);
+      const review = action === "accepted" ? duplicateReviewFromError(err, duplicateReview) : null;
+      if (review) {
+        setStatusMessage("Error: Review the existing memories before approving.");
+        await loadDuplicateDetails(review);
+      } else {
+        setStatusMessage(`Error: ${err.message || "Request failed. Please retry."}`);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -138,21 +187,31 @@ export default function ReviewCenterPage({
             verified collective memory.
           </p>
         </div>
-        <div className="auth-tabs compact-tabs">
+        <div className="row-actions">
           <button
             type="button"
-            className={`auth-tab ${tab === "pending" ? "active" : ""}`}
-            onClick={() => setTab("pending")}
+            className="secondary-button"
+            onClick={loadData}
+            disabled={loading || submitting}
           >
-            Pending ({pending.length})
+            {loading ? "Refreshing..." : "↻ Refresh"}
           </button>
-          <button
-            type="button"
-            className={`auth-tab ${tab === "history" ? "active" : ""}`}
-            onClick={() => setTab("history")}
-          >
-            Review History ({history.length})
-          </button>
+          <div className="auth-tabs compact-tabs">
+            <button
+              type="button"
+              className={`auth-tab ${tab === "pending" ? "active" : ""}`}
+              onClick={() => setTab("pending")}
+            >
+              Pending ({pending.length})
+            </button>
+            <button
+              type="button"
+              className={`auth-tab ${tab === "history" ? "active" : ""}`}
+              onClick={() => setTab("history")}
+            >
+              Review History ({history.length})
+            </button>
+          </div>
         </div>
       </header>
 
@@ -200,6 +259,7 @@ export default function ReviewCenterPage({
                   <button
                     type="button"
                     key={item.id}
+                    disabled={submitting}
                     className={`queue-item ${
                       selected?.id === item.id ? "active" : ""
                     }`}
@@ -274,11 +334,22 @@ export default function ReviewCenterPage({
                       id="review-solution-edit"
                       rows={8}
                       value={editedSolution}
-                      onChange={(e) => setEditedSolution(e.target.value)}
+                      onChange={(e) => {
+                        setEditedSolution(e.target.value);
+                        clearDuplicateReview();
+                        setStatusMessage("");
+                      }}
                       disabled={!canApprove || submitting}
                       placeholder="Edit or write the verified troubleshooting solution..."
                     />
                   </div>
+
+                  <DuplicateMemoryReview review={duplicateReview}
+                    onSelect={(id, checked) => {
+                      setDuplicateReview((current) => updateDistinctSelection(current, id, checked));
+                      setStatusMessage("");
+                    }}
+                    onRetry={() => duplicateReview && loadDuplicateDetails(duplicateReview)} />
 
                   <div className="form-field">
                     <label htmlFor="review-reject-reason">
@@ -314,7 +385,7 @@ export default function ReviewCenterPage({
                         <button
                           type="button"
                           className="primary-button"
-                          disabled={submitting || !editedSolution.trim()}
+                          disabled={submitting || !editedSolution.trim() || !canSubmitDuplicateReview(duplicateReview)}
                           onClick={() => handleDecision("accepted")}
                         >
                           {submitting ? "Saving..." : "✓ Approve & Store Memory"}

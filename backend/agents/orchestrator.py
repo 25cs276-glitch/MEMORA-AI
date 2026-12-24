@@ -1,9 +1,11 @@
 import time
+import logging
 from types import SimpleNamespace
 from uuid import uuid4
 
 from integrations.meko_client import MekoMCPClient, MekoUnavailable, extract_search_hits
 
+logger = logging.getLogger(__name__)
 
 class MEMORAOrchestrator:
     """Coordinates specialized MEMORA AI support pipeline modules sequentially."""
@@ -28,25 +30,26 @@ class MEMORAOrchestrator:
         """Search Meko first and use verified PostgreSQL memories as fallback."""
         meko_state, meko_error = "disabled", None
         context_hits, knowledge_hits = [], []
+        timings = {}
+
+        def timed(name, fn, *args, **kwargs):
+            start = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                timings[name] = round((time.perf_counter() - start) * 1000, 2)
+                logger.info('Memory retrieval %s took %.2f ms', name, timings[name])
+
         search_text = meko_query or ticket_text
         conversation_id = str(uuid4())
         if self.meko_client.settings.configured:
             try:
-                context = self.meko_client.context_search(
+                context = timed('meko_context_search', self.meko_client.context_search,
                     search_text,
                     conversation_id=conversation_id,
                 )
                 meko_state = "available"
                 context_hits = extract_search_hits(context, "memory")
-                if self.meko_client.settings.search_knowledge_base:
-                    try:
-                        kb = self.meko_client.knowledgebase_search(
-                            search_text,
-                            conversation_id=conversation_id,
-                        )
-                        knowledge_hits = extract_search_hits(kb, "knowledge_base")
-                    except MekoUnavailable as exc:
-                        meko_error = f"Knowledge base search failed ({type(exc).__name__})."
             except MekoUnavailable as exc:
                 meko_state, meko_error = "unavailable", str(exc)
 
@@ -62,7 +65,8 @@ class MEMORAOrchestrator:
             for hit in hits:
                 metadata = hit.get("metadata") or {}
                 hit_category = str(metadata.get("category") or "").strip().casefold()
-                if not (hit.get("verified") is True and hit.get("solution")):
+                if not (hit.get("verified") is True and isinstance(hit.get('solution'), str)
+                        and hit['solution'].strip()):
                     continue
                 if category_norm and hit_category and hit_category != category_norm:
                     continue
@@ -83,7 +87,7 @@ class MEMORAOrchestrator:
             # context. Search the memory source directly, including promoted
             # memories, before concluding that PostgreSQL fallback is needed.
             try:
-                direct = self.meko_client.memory_search(
+                direct = timed('meko_memory_search', self.meko_client.memory_search,
                     search_text,
                     conversation_id=conversation_id,
                 )
@@ -92,6 +96,15 @@ class MEMORAOrchestrator:
                 selected, cosine = first_approved(direct_hits)
             except MekoUnavailable as exc:
                 meko_error = f"Memory search failed ({type(exc).__name__})."
+
+        # Knowledge context is only needed when no approved memory supplies the solution.
+        if selected is None and meko_state == 'available' and self.meko_client.settings.search_knowledge_base:
+            try:
+                kb = timed('meko_knowledgebase_search', self.meko_client.knowledgebase_search,
+                           search_text, conversation_id=conversation_id)
+                knowledge_hits = extract_search_hits(kb, 'knowledge_base')
+            except MekoUnavailable as exc:
+                meko_error = f'Knowledge base search failed ({type(exc).__name__}).'
 
         if selected is not None:
             # Keep Meko's returned relevance ordering; raw similarity is only
@@ -124,17 +137,28 @@ class MEMORAOrchestrator:
                 "knowledge_context": [item.get("text", "") for item in knowledge_hits[:3]],
                 "local_fallback_used": False,
                 "similarity_score_kind": "cosine" if score is not None else "meko_ranked_verified",
+                "retrieval_timings_ms": timings,
             }
 
-        result = self.memory_retrieval_agent.retrieve_memory(
+        result = timed('postgres_fallback', self.memory_retrieval_agent.retrieve_memory,
             ticket_text=ticket_text, db=db, category=category
         )
+        text_search = getattr(self.memory_retrieval_agent, 'retrieve_text_memory', None)
+        if (not result.get('memory')
+                and not result.get('conflict_detected')
+                and result.get('similarity_score_kind') not in {'postgres_text_rank', 'postgres_exact_match'}
+                and callable(text_search)):
+            result = timed('postgres_text_fallback', text_search,
+                           ticket_text=ticket_text, db=db, category=category)
+        if result.get('memory') and 'similarity_score_kind' not in result:
+            result['similarity_score_kind'] = 'cosine'
         result.update({
             "memory_source": "postgres_fallback" if result.get("memory") else "none",
             "meko_status": meko_state, "meko_error": meko_error,
             "knowledge_base_hits": len(knowledge_hits),
             "knowledge_context": [hit.get("text", "") for hit in knowledge_hits[:3]],
             "local_fallback_used": True,
+            "retrieval_timings_ms": timings,
         })
         return result
 
@@ -158,7 +182,7 @@ class MEMORAOrchestrator:
                 "action": f"{action}_failed",
                 "status": "error",
                 "duration_ms": duration_ms,
-                "error_message": str(exc),
+                "error_message": type(exc).__name__,
             }
 
     def process_ticket(
@@ -256,6 +280,10 @@ class MEMORAOrchestrator:
             "knowledge_base_hits": retrieval_result.get("knowledge_base_hits", 0),
             "local_fallback_used": retrieval_result.get("local_fallback_used", True),
             "similarity_score_kind": retrieval_result.get("similarity_score_kind"),
+            "text_search_rank": retrieval_result.get("text_search_rank"),
+            "conflict_detected": bool(retrieval_result.get("conflict_detected", False)),
+            "conflicting_memory_ids": retrieval_result.get("conflicting_memory_ids", []),
+            "retrieval_timings_ms": retrieval_result.get("retrieval_timings_ms", {}),
         }
         agent_runs.append({**retrieval_meta, "details": retrieval_details})
 
@@ -293,6 +321,11 @@ class MEMORAOrchestrator:
             }
         elif solution_result.get("generation_method") in ("fallback", "validation_failed"):
             solution_meta["status"] = "warning"
+        if retrieval_result.get('similarity_score_kind') == 'postgres_text_rank' and matched_memory:
+            solution_result['requires_investigation'] = True
+        if retrieval_result.get('similarity_score_kind') == 'postgres_exact_match' and matched_memory:
+            solution_result['exact_match'] = True
+            solution_result['requires_investigation'] = False
         agent_runs.append({**solution_meta, "details": solution_result})
 
         # STEP 4: Verify solution
@@ -333,6 +366,8 @@ class MEMORAOrchestrator:
             "knowledge_base_hits": retrieval_result.get("knowledge_base_hits", 0),
             "local_fallback_used": retrieval_result.get("local_fallback_used", True),
             "similarity_score": similarity_score,
+            "similarity_score_kind": retrieval_result.get('similarity_score_kind'),
+            "text_search_rank": retrieval_result.get('text_search_rank'),
             "solution_details": solution_result,
             "suggested_solution": solution_result["solution"],
             "solution_source": solution_result["source"],

@@ -1,209 +1,195 @@
 # MEMORA AI — Collective Intelligence for AI Support
 
-An AI-powered collective intelligence platform for intelligent IT support using multi-agent AI and verified memory reuse.
+An AI-powered collective intelligence platform for intelligent IT support using multi-agent AI, FastEmbed ONNX semantic retrieval, PostgreSQL full-text lexical fallback, Meko Cloud integration, and human-reviewed memory reuse.
 
+**Team:** Thangaraj E, Thanusri A  
+**Repository:** https://github.com/25cs276-glitch/MEMORA-AI
 
-MEMORA AI is a human reviewed support platform that turns resolved support tickets into searchable, reusable organizational knowledge. Four cooperating agents classify incoming tickets, retrieve verified memories, generate a solution when needed, and decide whether a human review is required. Approved solutions become audited collective memories.
+MEMORA AI is a human-reviewed IT support platform that turns resolved support tickets into searchable, reusable organizational knowledge. Four cooperating agents classify incoming tickets, retrieve verified memories, generate validated troubleshooting steps when needed, and enforce human review before any new or conflicting solution enters collective memory.
 
-Meko Cloud is the primary AI memory provider. PostgreSQL remains the operational database and preserves existing collective memories as fallback during transition.
+Meko Cloud is supported as the primary remote AI memory provider when configured (`MEKO_ENABLED=true` with `MEKO_API_KEY`). PostgreSQL (local PostgreSQL or Neon) is the operational system of record and preserves `collective_memories` with both FastEmbed semantic vector search and cloud-safe lexical/full-text fallback.
 
 ## Architecture
 
 ```text
-React + Vite browser app
-        │ JWT authenticated REST API
+React + Vite Frontend (7 Pages, Vercel)
+        │ JWT-authenticated HTTPS REST API
         ▼
-FastAPI + SQLAlchemy ── MEMORA orchestrator
-        │                     ├─ Ticket Analysis Agent
-        │                     ├─ Memory Retrieval Agent
-        │                     ├─ Solution Agent
-        │                     └─ Verification Agent
-        ├─ Meko Cloud MCP: primary context search, approved learning and shared knowledge
-        ├─ PostgreSQL: users, tickets, solutions, legacy-memory fallback, reviews, audits, activities and Meko outbox
-        ├─ Sentence Transformers: all-MiniLM-L6-v2 embeddings
-        └─ Ollama: qwen2.5:3b local solution generation
+FastAPI + SQLAlchemy (Render / Local Uvicorn) ── MEMORAOrchestrator
+        │                                             ├─ 1. Ticket Analysis Agent (Rules + optional Ollama JSON)
+        │                                             ├─ 2. Memory Retrieval Agent (Meko -> FastEmbed -> PG Lexical)
+        │                                             ├─ 3. Solution Agent (Verified Memory -> Ollama -> Human Fallback)
+        │                                             └─ 4. Verification Agent (Strict Provenance & Threshold Gate)
+        ├─ Meko Cloud MCP (optional): context_search, memory_search, knowledgebase_search, outbox delivery
+        ├─ PostgreSQL / Neon: users, tickets, solutions, collective_memories, memory_audits,
+        │                     agent_activities, security_audit_logs, meko_memory_outbox
+        ├─ FastEmbed (ONNX): sentence-transformers/all-MiniLM-L6-v2 (384-d, cached in backend/.model_cache)
+        └─ Ollama (local or private HTTPS proxy): qwen2.5:3b with bounded concurrency & queue
 ```
 
 ## Features
 
-- Ticket submission with category and priority analysis.
-- Semantic search over verified collective memories.
-- Local Ollama generation when no suitable memory is found.
-- Human review queue with editable approval or rejection and reason.
-- Approved solutions create or update verified memories with audit history.
-- Ticket details, dashboard statistics, and per-agent activity timeline.
-- JWT authentication and role-based access for Administrators, Reviewers, Support Agents, and Regular Users.
-- PostgreSQL-backed persistence and versioned Alembic migrations.
-- Meko-first context search and knowledge-base search, with explicitly labeled PostgreSQL fallback.
-- Human approvals are committed locally with an idempotency-keyed Meko outbox and retried after Meko failures.
-- Meko status and retrieval-source metrics are exposed in the dashboard and activity history.
+- **Multi-Agent Ticket Pipeline:** Deterministic rule + optional Ollama-assisted classification, priority assignment, entity/symptom extraction, retrieval, generation, and verification.
+- **Three-Tier Verified Memory Retrieval:**
+  1. **Meko Cloud MCP** (when configured and reachable) for explicitly MEMORA-approved memories.
+  2. **FastEmbed ONNX Embeddings** (`sentence-transformers/all-MiniLM-L6-v2`, 384-d cosine similarity, threshold `0.75`, verification gate `0.78`) without PyTorch.
+  3. **Database-Backed Lexical & Exact-Match Fallback** (PostgreSQL `tsvector` + `ts_rank_cd` when embeddings are disabled or unavailable): reuses exact repeated verified tickets, preserves technical numbers/error codes/commands/flags/negations, blocks silent reuse on conflicting exact solutions, and never labels lexical rank as cosine similarity.
+- **Resilient Ollama Integration (`qwen2.5:3b`):** Bounded concurrency semaphore, request queue limits, deadline-aware retries, JSON schema validation for ticket analysis, safety validation for generated solutions, graceful fallback to `Human Investigation`, and `scripts/ollama_proxy.py` for authenticated private tunnel connectivity.
+- **Human Review & Duplicate/Conflict Safeguards:** Editable approval or mandatory-reason rejection; advisory-locked duplicate detection (`backend/duplicate_memory.py`) requiring explicit confirmation (`409` -> `confirmed_distinct_memory_ids`) when similar or conflicting solutions exist.
+- **Security & Customer Privacy Isolation:** Bcrypt password hashing, HS256 JWT authentication, 4 RBAC roles (`Administrator`, `Reviewer`, `Support Agent`, `Regular User`), strict per-customer ticket/activity isolation, redaction of internal rejection reasons/error diagnostics/unverified memories from `Regular User`, `backend/privacy.py` PII/credential redaction before storing or transmitting approved learnings to Meko, accidental-PII publication blocking on human review approval, masking originating ticket titles/descriptions in customer-facing shared memories, security response headers, and sliding-window rate limiting.
+- **Transactional Outbox & Auditability:** `MemoryAudit`, `SecurityAuditLog`, `AgentActivity`, and idempotency-keyed `MekoMemoryOutbox` with crash recovery and reconciliation.
 
-## Technology
+## Technology Stack
 
-- Frontend: React 19, Vite, JavaScript, CSS.
-- Backend: Python, FastAPI, SQLAlchemy, Pydantic.
-- Database: PostgreSQL.
-- Embeddings: Sentence Transformers `all-MiniLM-L6-v2`.
-- Local LLM: Ollama `qwen2.5:3b`.
+- **Frontend:** React 19, Vite 8, JavaScript, CSS.
+- **Backend:** Python 3.12, FastAPI, SQLAlchemy 2, Alembic, Pydantic 2, PyJWT, bcrypt.
+- **Database:** PostgreSQL 15+ (tested locally on PostgreSQL 18.7) / Neon; isolated SQLite for unit/integration tests.
+- **Embeddings:** FastEmbed (`fastembed>=0.7.0`, ONNX Runtime) running `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions).
+- **LLM Inference:** Ollama (`qwen2.5:3b`).
 
-## Requirements
+## Local Setup & Exact Run Commands
 
-- Windows PowerShell examples below; Python 3.12 is the documented backend version.
-- Node.js and npm compatible with the Vite version in `frontend/package.json`.
-- PostgreSQL available locally or at a configured host.
-- Ollama installed with `qwen2.5:3b` pulled for generated solutions.
-- A Meko Cloud API key and access to the existing `MEMORA-AI` datapack to enable hosted memory.
+### Prerequisites
 
-Install the model once:
+- Python 3.12
+- Node.js 20+ and npm
+- PostgreSQL (local or Neon)
+- Optional for local AI generation: Ollama (`ollama pull qwen2.5:3b`)
 
-```powershell
-ollama pull qwen2.5:3b
-ollama list
-```
-
-## Local setup
-
-### 1. Configure PostgreSQL and the backend
-
-Use only the existing dedicated `memora_ai_test` database for this integration workflow. It already has the application schema and outbox migration; do not recreate or reinitialize it. Before any database-changing command, verify `SELECT current_database()` returns exactly `memora_ai_test`; never target `memora_ai`. If the test database is unavailable, stop and arrange its setup separately.
+### 1. Backend Setup
 
 ```powershell
 cd backend
 Copy-Item .env.example .env
-```
-
-Edit `backend/.env` with the test database connection values (`DB_NAME=memora_ai_test`) and a persistent local JWT secret. Generate one without putting it in shell history or source control:
-
-```powershell
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-```
-
-Paste that value into the ignored `backend/.env` as `MEMORA_JWT_SECRET`. Set `DB_NAME` to the database you created. Create a virtual environment and install dependencies:
-
-```powershell
 py -3.12 -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Normal FastAPI startup does not apply migrations. Revision `a31df47e9c20` is already applied to `memora_ai_test`. For a deliberate recheck or future test-only upgrade, use the guarded helper, which verifies `current_database()` before Alembic runs:
+Generate a persistent JWT secret (32+ bytes) and set database/env values in `backend/.env`:
 
 ```powershell
-cd ..
-.\scripts\apply_outbox_memora_ai_test.ps1 -Action current
+.\venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-For Meko Cloud, add these variables to the ignored `backend/.env`; leave the API key in a protected local file or secret store and never paste it into source control:
-
-```dotenv
-MEKO_ENABLED=true
-MEKO_API_KEY=<set privately>
-MEKO_MCP_URL=https://mcp.mekodata.ai/mcp
-MEKO_DATAPACK_ID=75508a37-b7c0-49c9-9b4a-64a802e1d3a3
-MEKO_TIMEOUT=8
-MEKO_PROMOTE_APPROVED_MEMORIES=false
-MEKO_SEARCH_KNOWLEDGE_BASE=true
-```
-
-Only enable `MEKO_PROMOTE_APPROVED_MEMORIES` after confirming the API key has owner/maintainer permission and the intended datapack sharing policy. Meko promotion moves approved memories out of private storage into shared knowledge. Normal FastAPI startup never applies migrations. Revision `a31df47e9c20` has been applied and verified only on `memora_ai_test`; no migration was run against `memora_ai`. See [Meko integration and database migration notes](docs/MEKO_INTEGRATION.md) before any migration.
-
-### 2. Start FastAPI
-
-From `backend/`, pin the application to the dedicated test database, verify its identity, and keep Meko promotion disabled:
+Pre-download the FastEmbed ONNX model into `backend/.model_cache` (recommended so serving never waits on Hugging Face downloads):
 
 ```powershell
-$env:DB_NAME = "memora_ai_test"
-$env:DB_HOST = "localhost"
-if (Select-String -Path .env -Pattern '^\s*DATABASE_URL\s*=' -Quiet) { throw "DATABASE_URL in .env bypasses the selected test database." }
-$env:DATABASE_URL = $null
-$env:MEKO_PROMOTE_APPROVED_MEMORIES = "false"
-.\venv\Scripts\python.exe -c "from dotenv import load_dotenv; load_dotenv(); import os; os.environ['DB_NAME']='memora_ai_test'; os.environ['DB_HOST']='localhost'; os.environ.pop('DATABASE_URL',None); from database import engine; from sqlalchemy import text; c=engine.connect(); name=c.execute(text('SELECT current_database()')).scalar(); c.close(); print(name); raise SystemExit(0 if name=='memora_ai_test' else 1)"
-if ($LASTEXITCODE -ne 0) { throw "Refusing to start: database identity is not memora_ai_test." }
+.\venv\Scripts\python.exe download_model.py
+```
+
+### 2. Database Schema & Migrations
+
+Normal FastAPI startup does **not** run schema migrations. Apply Alembic migrations explicitly against your target database (example using `memora_ai_test`):
+
+```powershell
+$env:MEMORA_MIGRATION_DATABASE_URL = "postgresql+psycopg://<user>:<password>@localhost:5432/memora_ai_test"
+$env:MEMORA_MIGRATION_TARGET = "memora_ai_test"
+.\scripts\migrate_db.ps1 -Action upgrade -ConfirmTargetDatabase memora_ai_test
+```
+
+For disposable local development databases without Alembic history, `scripts/init_local_db.ps1` runs the additive initializer after explicit target confirmation.
+
+### 3. Start Ollama (Optional for Local Generation)
+
+```powershell
+ollama pull qwen2.5:3b
+ollama serve
+```
+
+If exposing local Ollama to a remote Render backend through a private HTTPS tunnel (never expose raw port `11434` publicly):
+
+```powershell
+$env:OLLAMA_AUTH_TOKEN = "<32+_char_random_token>"
+.\backend\venv\Scripts\python.exe .\scripts\ollama_proxy.py
+```
+
+### 4. Start Backend API
+
+```powershell
+cd backend
 .\venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-The API health endpoint is `http://127.0.0.1:8000/health`; OpenAPI documentation is available at `http://127.0.0.1:8000/docs` in development.
+Or use the helper script from repo root:
 
-### 3. Start React + Vite
+```powershell
+.\scripts\start_backend.ps1
+```
 
-In another PowerShell window:
+- Health check: `http://127.0.0.1:8000/health`
+- Status check: `http://127.0.0.1:8000/api/status`
+- Swagger UI (development only): `http://127.0.0.1:8000/docs`
+
+### 5. Start Frontend
+
+In a second terminal:
 
 ```powershell
 cd frontend
 Copy-Item .env.example .env
 npm install
-$env:VITE_API_BASE_URL = "http://127.0.0.1:8000"
-npm run dev -- --host 127.0.0.1
+npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open `http://127.0.0.1:5173`. The frontend API base URL is set in `frontend/.env`.
+Open `http://127.0.0.1:5173`. When the `users` table is empty, the UI presents initial Administrator setup.
 
-When the `users` table is empty, the app presents initial setup to create the first Administrator. Administrators can create Reviewer, Support Agent, and Regular User accounts in Settings & Admin.
+## Deployment (Render + Vercel + Neon)
 
-## Ticket lifecycle
+- **Backend (Render):**
+  - Root directory: `backend`
+  - Install command: `pip install -r requirements-render.txt && python download_model.py` (or set `MEMORA_EMBEDDINGS_ENABLED=false` to run in ultra-lightweight lexical cloud mode without ONNX model caching)
+  - Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1`
+  - Required env vars: `MEMORA_ENV=production`, `MEMORA_JWT_SECRET` (32+ random bytes), `DATABASE_URL` (Neon Postgres URL), `CORS_ORIGINS=https://<your-vercel-domain>`, `MEMORA_EMBEDDINGS_ENABLED` (`true` if FastEmbed cached, else `false`), `MEMORA_OLLAMA_ENABLED` (`false` unless `OLLAMA_URL` points to an HTTPS private tunnel with `OLLAMA_AUTH_TOKEN`).
+- **Frontend (Vercel):**
+  - Root directory: `frontend`
+  - Build command: `npm run build`
+  - Output directory: `dist`
+  - Environment variable: `VITE_API_BASE_URL=https://<your-render-backend-domain>`
 
-1. Ticket Analysis classifies the issue and estimates priority.
-2. Memory Retrieval searches Meko context first, then the Meko Knowledge Base; preserved verified PostgreSQL memories are fallback-only.
-3. Solution reuses an explicitly MEMORA-approved Meko memory or verified PostgreSQL fallback, or asks Ollama when no suitable memory exists.
-4. Verification routes generated or otherwise unverified recommendations to human review.
-5. A Reviewer or Administrator approves an edited solution or rejects it with a reason.
-6. Approval resolves the ticket and creates or updates the preserved PostgreSQL legacy record, audit event and transactional Meko outbox row. Rejection leaves the ticket in review and does not add a memory.
+## Tests & Quality Checks
 
-## Tests and quality checks
-
-Backend tests use pytest:
+Backend unit, security, Ollama, FastEmbed, and E2E tests (run from repository root):
 
 ```powershell
-cd backend
-.\venv\Scripts\python.exe -m pytest tests -v
+.\backend\venv\Scripts\python.exe -m pytest backend/tests -v
 ```
 
-The PostgreSQL concurrency test is opt-in and accepts only `memora_ai_test`; set `MEMORA_TEST_DATABASE_URL` only when that disposable database is available and empty as required by the test.
-
-Frontend checks:
+Opt-in native PostgreSQL full-text search and concurrency tests (requires an empty loopback DB matching `memora_text_search_test`):
 
 ```powershell
-cd frontend
-npm run lint
-npm run build
+$env:MEMORA_ISOLATED_PG_TEST = "1"
+$env:MEMORA_TEST_POSTGRES_URL = "postgresql+psycopg://<user>:<password>@127.0.0.1:5432/memora_text_search_test"
+.\backend\venv\Scripts\python.exe -m pytest backend/tests/test_text_memory_postgres.py -v
 ```
 
-The dataset under `dataset/` contains 36 synthetic tickets and 10 synthetic reference memories. Validate without database or network access:
+Frontend tests, lint, and production build:
 
 ```powershell
-..\backend\venv\Scripts\python.exe .\experiments\benchmark_meko.py --validate-only
+npm --prefix frontend test
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
-The live Ticket A approval -> Meko outbox -> Ticket B reuse flow was verified on 2026-12-19 using a synthetic Software Issue and the existing `MEMORA-AI` datapack. Ticket B explicitly reported `Meko Memory` (not PostgreSQL fallback); the controlled report is in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md). No benchmark memories were seeded and promotion remained disabled. The full 36-ticket live benchmark was not run. `experiments/evaluation_report.json` is the historical PostgreSQL-only baseline, not Meko performance.
+Offline dataset validation (`dataset/it_helpdesk_eval.json` — 36 synthetic tickets, 10 synthetic memories):
 
-Current targeted tests and browser evidence are in [TEST_REPORT.md](TEST_REPORT.md); operational and production gates are in [RELEASE_READINESS.md](docs/RELEASE_READINESS.md).
+```powershell
+.\backend\venv\Scripts\python.exe .\experiments\benchmark_meko.py --validate-only
+```
 
-## Database backup and restore
+## Security & Known Limitations
 
-PowerShell backup and restore helpers are in `scripts/`. They require explicit database targets and confirmations. Use a separate disposable database for restore validation. Inspect the script and confirm the target before running; never restore over a database with records you need.
+- **Never commit `.env` files, API keys, database URLs, or model caches.**
+- **Production guards:** `MEMORA_ENV=production` disables `/docs`, `/redoc`, and `/openapi.json`, rejects weak/placeholder `MEMORA_JWT_SECRET` (< 32 bytes), and rejects missing or wildcard `CORS_ORIGINS`.
+- **Single-worker rate limiting:** `SlidingWindowRateLimiter` is in-memory per process; run `--workers 1` or move rate limiting to Redis before scaling to multiple API workers.
+- **In-process cosine scan:** Embedding search scans verified rows in Python (`O(N)`); add `pgvector` HNSW indexing for very large memory collections.
+- **Private Ollama tunnel:** Cloud deployments must either disable Ollama (`MEMORA_OLLAMA_ENABLED=false`) or connect over HTTPS with `OLLAMA_AUTH_TOKEN` to a private tunnel/proxy; never expose raw Ollama to the public internet.
 
-## Security notes
+## Additional Documentation
 
-- Never commit `.env` files, passwords, JWT secrets, private keys, dumps, or local model files.
-- Use a unique persistent `MEMORA_JWT_SECRET` of at least 32 bytes in production and set `MEMORA_ENV=production`.
-- Set `CORS_ORIGINS` to the exact trusted frontend origins.
-- Use HTTPS, a protected secret manager, backups, and a shared rate limiter for multi-worker production deployments.
-- Protect PostgreSQL and Ollama from untrusted network access. Ollama is configured as a local dependency by default.
-
-## Documentation
-
-- [Project technical documentation](docs/PROJECT_DOCUMENTATION.md)
-- [Release readiness and known limitations](docs/RELEASE_READINESS.md)
-- [Demonstration scenario](docs/DEMO_SCENARIO.md)
-
-## Final handoff
-
-- [Demonstration checklist](docs/MEKO_DEMO.md)
-- [Architecture and agent workflow](docs/PROJECT_DOCUMENTATION.md)
-- [Recorded live benchmark and limitations](BENCHMARK_REPORT.md)
-- [Release readiness and recovery checklist](docs/RELEASE_READINESS.md)
-- [Previous test evidence](TEST_REPORT.md)
-
-The local demo uses the existing test schema. Startup does not run migrations. A single live ticket pair demonstrated Meko reuse; broader latency and retrieval accuracy remain unverified. Production requires independent review and approval of the deployment environment and database plan.
-
-### Challenge 2
-Team members are Thangaraj E and Thanusri A. See the [technical report](docs/PROJECT_DOCUMENTATION.md), [demo checklist](docs/MEKO_DEMO.md) and [bounded benchmark](BENCHMARK_REPORT.md). The live evidence covers one private Meko memory reuse pair. Shared datapack visibility and a full live corpus benchmark remain unverified.
+- [Technical & Hackathon Documentation](docs/PROJECT_DOCUMENTATION.md)
+- [Ollama Private Funnel Setup](docs/OLLAMA_TUNNEL.md)
+- [Production Release Readiness](docs/RELEASE_READINESS.md)
+- [Meko Integration Notes](docs/MEKO_INTEGRATION.md)
+- [Demonstration Scenario](docs/DEMO_SCENARIO.md)
+- [Test Report](TEST_REPORT.md)
+- [Bounded Live Benchmark](BENCHMARK_REPORT.md)

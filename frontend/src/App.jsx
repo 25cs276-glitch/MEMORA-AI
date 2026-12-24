@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, getStoredToken, setStoredToken } from "./api";
+import { api, getStoredToken, setStoredToken, setUnauthorizedHandler } from "./api";
 import AuthView from "./components/AuthView";
-import { isReviewerRole } from "./constants";
+import { isReviewerRole, isStaffRole } from "./constants";
 import ActivitiesPage from "./pages/ActivitiesPage";
 import DashboardPage from "./pages/DashboardPage";
 import MemoriesPage from "./pages/MemoriesPage";
@@ -25,14 +25,65 @@ function App() {
 
   const [inspectTicketId, setInspectTicketId] = useState(null);
   const [activityTicketId, setActivityTicketId] = useState(null);
+  const [sessionNotice, setSessionNotice] = useState("");
 
-  const loadDashboard = useCallback(async () => {
+  const runAuthBootstrap = useCallback(async (isActive = () => true) => {
+    try {
+      const boot = await api.getBootstrapStatus();
+      if (!isActive()) return;
+      setNeedsBootstrap(Boolean(boot.needs_bootstrap));
+
+      if (getStoredToken()) {
+        try {
+          const me = await api.getMe();
+          if (isActive()) {
+            setCurrentUser(me);
+          }
+        } catch {
+          setStoredToken("");
+        }
+      }
+      if (isActive()) {
+        setAuthError("");
+      }
+    } catch (err) {
+      if (isActive()) {
+        setAuthError(err.message || "Cannot reach MEMORA AI backend.");
+      }
+    } finally {
+      if (isActive()) {
+        setAuthReady(true);
+      }
+    }
+  }, []);
+
+  const handleRetryAuth = () => {
+    setAuthReady(false);
+    setAuthError("");
+    runAuthBootstrap();
+  };
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCurrentUser(null);
+      setDashboardStats(null);
+      setMekoStatus(null);
+      setActivePage("dashboard");
+      setSessionNotice("Your session expired. Please sign in again.");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  const loadDashboard = useCallback(async (userOverride = null) => {
+    const targetUser = userOverride || currentUser;
     setDashboardLoading(true);
     setDashboardError("");
     try {
       const [data, meko] = await Promise.all([
         api.getDashboardStats(),
-        api.getMekoStatus().catch(() => null),
+        isStaffRole(targetUser?.role)
+          ? api.getMekoStatus().catch(() => null)
+          : Promise.resolve(null),
       ]);
       setDashboardStats(data);
       setMekoStatus(meko);
@@ -41,40 +92,17 @@ function App() {
     } finally {
       setDashboardLoading(false);
     }
-  }, []);
+  }, [currentUser]);
 
   useEffect(() => {
     let active = true;
     (async () => {
-      try {
-        const boot = await api.getBootstrapStatus();
-        if (!active) return;
-        setNeedsBootstrap(Boolean(boot.needs_bootstrap));
-
-        if (getStoredToken()) {
-          try {
-            const me = await api.getMe();
-            if (active) {
-              setCurrentUser(me);
-            }
-          } catch {
-            setStoredToken("");
-          }
-        }
-      } catch (err) {
-        if (active) {
-          setAuthError(err.message || "Cannot reach MEMORA AI backend.");
-        }
-      } finally {
-        if (active) {
-          setAuthReady(true);
-        }
-      }
+      await runAuthBootstrap(() => active);
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [runAuthBootstrap]);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -84,7 +112,9 @@ function App() {
       try {
         const [data, meko] = await Promise.all([
           api.getDashboardStats(),
-          api.getMekoStatus().catch(() => null),
+          isStaffRole(currentUser.role)
+            ? api.getMekoStatus().catch(() => null)
+            : Promise.resolve(null),
         ]);
         if (active) {
           setDashboardStats(data);
@@ -107,6 +137,7 @@ function App() {
   }, [currentUser]);
 
   const handleAuthenticated = (user) => {
+    setSessionNotice("");
     setNeedsBootstrap(false);
     setCurrentUser(user);
     setActivePage("dashboard");
@@ -114,8 +145,10 @@ function App() {
 
   const handleLogout = () => {
     setStoredToken("");
+    setSessionNotice("");
     setCurrentUser(null);
     setDashboardStats(null);
+    setMekoStatus(null);
     setActivePage("dashboard");
   };
 
@@ -147,6 +180,13 @@ function App() {
           <p className="auth-footnote">
             Ensure the FastAPI backend is running at {api.getBaseUrl()}.
           </p>
+          <button
+            type="button"
+            className="primary-button auth-submit"
+            onClick={handleRetryAuth}
+          >
+            Retry Connection
+          </button>
         </div>
       </div>
     );
@@ -156,12 +196,14 @@ function App() {
     return (
       <AuthView
         needsBootstrap={needsBootstrap}
+        sessionNotice={sessionNotice}
         onAuthenticated={handleAuthenticated}
       />
     );
   }
 
   const pendingCount = dashboardStats?.tickets?.needs_human_review ?? 0;
+  const userIsStaff = isStaffRole(currentUser.role);
 
   return (
     <div className="app-shell">
@@ -176,9 +218,10 @@ function App() {
 
         <div className="sidebar-label">WORKSPACE</div>
 
-        <nav className="sidebar-nav">
+        <nav className="sidebar-nav" aria-label="Main navigation">
           <button
             type="button"
+            aria-current={activePage === "dashboard" ? "page" : undefined}
             className={`nav-link ${activePage === "dashboard" ? "active" : ""}`}
             onClick={() => {
               setActivePage("dashboard");
@@ -190,6 +233,7 @@ function App() {
 
           <button
             type="button"
+            aria-current={activePage === "submit" ? "page" : undefined}
             className={`nav-link ${activePage === "submit" ? "active" : ""}`}
             onClick={() => setActivePage("submit")}
           >
@@ -198,25 +242,30 @@ function App() {
 
           <button
             type="button"
+            aria-current={activePage === "tickets" ? "page" : undefined}
             className={`nav-link ${activePage === "tickets" ? "active" : ""}`}
             onClick={() => setActivePage("tickets")}
           >
             <span>▤</span> Ticket Management
           </button>
 
-          <button
-            type="button"
-            className={`nav-link ${activePage === "review" ? "active" : ""}`}
-            onClick={() => setActivePage("review")}
-          >
-            <span>✓</span> Human Review
-            {isReviewerRole(currentUser.role) && pendingCount > 0 && (
-              <span className="nav-badge">{pendingCount}</span>
-            )}
-          </button>
+          {userIsStaff && (
+            <button
+              type="button"
+              aria-current={activePage === "review" ? "page" : undefined}
+              className={`nav-link ${activePage === "review" ? "active" : ""}`}
+              onClick={() => setActivePage("review")}
+            >
+              <span>✓</span> Human Review
+              {isReviewerRole(currentUser.role) && pendingCount > 0 && (
+                <span className="nav-badge">{pendingCount}</span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
+            aria-current={activePage === "memories" ? "page" : undefined}
             className={`nav-link ${activePage === "memories" ? "active" : ""}`}
             onClick={() => setActivePage("memories")}
           >
@@ -225,6 +274,7 @@ function App() {
 
           <button
             type="button"
+            aria-current={activePage === "activities" ? "page" : undefined}
             className={`nav-link ${activePage === "activities" ? "active" : ""}`}
             onClick={() => setActivePage("activities")}
           >
@@ -233,6 +283,7 @@ function App() {
 
           <button
             type="button"
+            aria-current={activePage === "settings" ? "page" : undefined}
             className={`nav-link ${activePage === "settings" ? "active" : ""}`}
             onClick={() => setActivePage("settings")}
           >
@@ -249,24 +300,28 @@ function App() {
           <p>
             API {api.getBaseUrl().replace("http://", "").replace("https://", "")}
           </p>
-          <p>
-            Meko{" "}
-            {mekoStatus?.connection?.connected === true
-              ? "connected"
-              : mekoStatus?.configured
-                ? "configured"
-                : "not configured"}
-          </p>
+          {userIsStaff && (
+            <p>
+              Meko{" "}
+              {mekoStatus?.connection?.discoverable === true
+                ? "connected"
+                : mekoStatus?.configured
+                  ? "configured"
+                  : "not configured"}
+            </p>
+          )}
         </div>
       </aside>
 
       <main className="main-content">
         {activePage === "dashboard" && (
           <DashboardPage
+            currentUser={currentUser}
             stats={dashboardStats}
             mekoStatus={mekoStatus}
             loading={dashboardLoading}
             error={dashboardError}
+            onRefresh={() => loadDashboard()}
             onNavigate={setActivePage}
             onInspectTicket={handleInspectTicket}
           />

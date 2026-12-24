@@ -4,6 +4,7 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.phase11_pw/
 .mypy_cache/
 .ruff_cache/
 .coverage
@@ -45,6 +46,8 @@ pnpm-debug.log*
 # Local models and ML caches
 models/
 model_cache/
+.model_cache/
+backend/.model_cache/
 .cache/
 .cache/huggingface/
 .cache/torch/

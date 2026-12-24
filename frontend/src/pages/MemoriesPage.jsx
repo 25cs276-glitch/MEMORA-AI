@@ -9,6 +9,8 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
   const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [verifiedFilter, setVerifiedFilter] = useState("all");
 
   const [selectedDetail, setSelectedDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -32,7 +34,11 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
     setLoading(true);
     setError("");
     try {
-      const data = await api.getMemories();
+      const params = {
+        category: categoryFilter,
+        ...(canCreate && verifiedFilter !== "all" ? { verified: verifiedFilter === "verified" } : {}),
+      };
+      const data = await api.getMemories(params);
       setMemories(data);
       setResults(data);
       setSearchMode(false);
@@ -41,13 +47,17 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canCreate, categoryFilter, verifiedFilter]);
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const data = await api.getMemories();
+        const params = {
+          category: categoryFilter,
+          ...(canCreate && verifiedFilter !== "all" ? { verified: verifiedFilter === "verified" } : {}),
+        };
+        const data = await api.getMemories(params);
         if (!active) return;
         setMemories(data);
         setResults(data);
@@ -61,7 +71,7 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [canCreate, categoryFilter, verifiedFilter]);
 
   const handleSearch = async (e) => {
     e.preventDefault();
@@ -333,12 +343,42 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
 
         <form className="memory-search-form" onSubmit={handleSearch}>
           <input
+            aria-label="Search collective memories"
             className="search-input"
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Describe a support problem to search verified memories by meaning..."
           />
+          {!searchMode && (
+            <>
+              <select
+                aria-label="Filter memories by category"
+                className="filter-select"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+              >
+                <option value="all">All categories</option>
+                {TICKET_CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              {canCreate && (
+                <select
+                  aria-label="Filter memories by verification status"
+                  className="filter-select"
+                  value={verifiedFilter}
+                  onChange={(e) => setVerifiedFilter(e.target.value)}
+                >
+                  <option value="all">All verification states</option>
+                  <option value="verified">Verified only</option>
+                  <option value="unverified">Unverified only</option>
+                </select>
+              )}
+            </>
+          )}
           <button type="submit" className="primary-button" disabled={loading}>
             {loading ? "Searching..." : "Semantic Search"}
           </button>
@@ -420,10 +460,21 @@ export default function MemoriesPage({ currentUser, onInspectTicket }) {
                   {memory.source_ticket_id && (
                     <span>Source Ticket: #{memory.source_ticket_id}</span>
                   )}
-                  {memory.similarity_score !== undefined && (
+                  {memory.similarity_score_kind === "postgres_exact_match" ? (
+                    <span>Match: Exact verified match</span>
+                  ) : memory.similarity_score_kind === "postgres_text_rank" ? (
                     <span>
-                      Similarity: {(memory.similarity_score * 100).toFixed(1)}%
+                      Lexical Rank:{" "}
+                      {memory.text_search_rank != null
+                        ? Number(memory.text_search_rank).toFixed(2)
+                        : "Matched"}
                     </span>
+                  ) : (
+                    memory.similarity_score != null && (
+                      <span>
+                        Similarity: {(Number(memory.similarity_score) * 100).toFixed(1)}%
+                      </span>
+                    )
                   )}
                 </div>
 

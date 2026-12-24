@@ -124,7 +124,17 @@ export default function TicketsPage({
             agent execution history.
           </p>
         </div>
-        <span className="total-pill">{tickets.length} ticket(s)</span>
+        <div className="row-actions">
+          <span className="total-pill">{tickets.length} ticket(s)</span>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={loadTickets}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "↻ Refresh"}
+          </button>
+        </div>
       </header>
 
       {error && <div className="alert alert-error">{error}</div>}
@@ -132,6 +142,7 @@ export default function TicketsPage({
       <section className="content-card">
         <div className="ticket-toolbar">
           <input
+            aria-label="Search tickets"
             className="search-input"
             type="search"
             placeholder="Search by title, description, or ticket ID..."
@@ -139,6 +150,7 @@ export default function TicketsPage({
             onChange={(e) => setSearch(e.target.value)}
           />
           <select
+            aria-label="Filter tickets by category"
             className="filter-select"
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
@@ -151,6 +163,7 @@ export default function TicketsPage({
             ))}
           </select>
           <select
+            aria-label="Filter tickets by status"
             className="filter-select"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
@@ -162,6 +175,7 @@ export default function TicketsPage({
             <option value="closed">Closed</option>
           </select>
           <select
+            aria-label="Filter tickets by priority"
             className="filter-select"
             value={priorityFilter}
             onChange={(e) => setPriorityFilter(e.target.value)}
@@ -173,6 +187,20 @@ export default function TicketsPage({
               </option>
             ))}
           </select>
+          {(search || statusFilter !== "all" || categoryFilter !== "all" || priorityFilter !== "all") && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                setSearch("");
+                setStatusFilter("all");
+                setCategoryFilter("all");
+                setPriorityFilter("all");
+              }}
+            >
+              Clear
+            </button>
+          )}
         </div>
 
         {loading ? (

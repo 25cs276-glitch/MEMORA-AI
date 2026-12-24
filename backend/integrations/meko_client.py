@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
+
 
 DEFAULT_MCP_URL = "https://mcp.mekodata.ai/mcp"
 DEFAULT_DATAPACK_ID = "75508a37-b7c0-49c9-9b4a-64a802e1d3a3"
@@ -54,7 +56,7 @@ def parse_approved_memory_text(text: Any) -> dict[str, str]:
     parsed: dict[str, str] = {}
     source_marker = "MEMORA_SOURCE_KEY: "
     if value.startswith(source_marker):
-        parsed["source_key"] = value[len(source_marker):].splitlines()[0].strip()
+        parsed["source_key"] = value[len(source_marker):].partition("\n")[0].strip()
     for key, label in (("title", "Title:"), ("category", "Category:"),
                        ("problem_pattern", "Problem:")):
         marker = f"\n{label} "
@@ -116,27 +118,31 @@ class MekoSettings:
     def configured(self) -> bool:
         return self.enabled and bool(self.api_key and self.datapack_id)
 
-    def public_status(self) -> dict[str, Any]:
+    def public_status(self, *, include_datapack_id: bool = False) -> dict[str, Any]:
         if not self.enabled:
             reason = "disabled" if not os.getenv("MEKO_ENABLED", "false").lower() in {
                 "1", "true", "yes", "on"
             } else "missing_api_key"
-            return {
+            payload = {
                 "enabled": False,
                 "configured": False,
                 "connected": False,
                 "provider": "Meko",
-                "datapack_id": self.datapack_id,
                 "reason": reason,
             }
-        return {
+            if include_datapack_id:
+                payload["datapack_id"] = self.datapack_id
+            return payload
+        payload = {
             "enabled": True,
             "configured": self.configured,
             "connected": None,
             "provider": "Meko",
-            "datapack_id": self.datapack_id,
             "reason": None if self.configured else "missing_api_key",
         }
+        if include_datapack_id:
+            payload["datapack_id"] = self.datapack_id
+        return payload
 
 
 class MekoMCPClient:
@@ -150,51 +156,53 @@ class MekoMCPClient:
             raise MekoUnavailable("Meko integration is not configured.")
         try:
             from mcp import ClientSession
-            from mcp.client.streamable_http import streamablehttp_client
+            from mcp.client.streamable_http import streamable_http_client
         except ImportError as exc:
             raise MekoUnavailable("The MCP Python SDK is not installed.") from exc
 
         try:
-            async with streamablehttp_client(
-                self.settings.mcp_url,
+            async with httpx.AsyncClient(
                 headers={
                     "Authorization": f"Bearer {self.settings.api_key}",
                     "User-Agent": "MEMORA-AI/1.0",
                 },
-                timeout=self.settings.timeout,
-                sse_read_timeout=self.settings.timeout,
-            ) as (read_stream, write_stream, _get_session_id):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    tools = await session.list_tools()
-                    tool = next((item for item in tools.tools if item.name == tool_name), None)
-                    if tool is None:
-                        raise MekoToolUnavailable(
-                            f"Meko server does not expose required tool '{tool_name}'."
-                        )
-                    schema = tool.inputSchema or {}
-                    properties = schema.get("properties", {})
-                    required = set(schema.get("required", []))
-                    filtered = {key: value for key, value in arguments.items() if key in properties}
-                    missing = required.difference(filtered)
-                    if missing:
-                        raise MekoToolUnavailable(
-                            f"Meko tool '{tool_name}' requires unsupported input fields."
-                        )
-                    result = await session.call_tool(tool_name, filtered)
-                    if getattr(result, "isError", False):
-                        raise MekoUnavailable(f"Meko tool '{tool_name}' returned an error.")
-                    structured = getattr(result, "structuredContent", None)
-                    if structured is not None:
-                        return structured
-                    for block in getattr(result, "content", []) or []:
-                        text = getattr(block, "text", None)
-                        if text:
-                            try:
-                                return json.loads(text)
-                            except (TypeError, json.JSONDecodeError):
-                                return {"text": text}
-                    return {}
+                timeout=httpx.Timeout(self.settings.timeout, read=self.settings.timeout),
+            ) as http_client:
+                async with streamable_http_client(
+                    self.settings.mcp_url,
+                    http_client=http_client,
+                ) as (read_stream, write_stream, _get_session_id):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        tool = next((item for item in tools.tools if item.name == tool_name), None)
+                        if tool is None:
+                            raise MekoToolUnavailable(
+                                f"Meko server does not expose required tool '{tool_name}'."
+                            )
+                        schema = tool.inputSchema or {}
+                        properties = schema.get("properties", {})
+                        required = set(schema.get("required", []))
+                        filtered = {key: value for key, value in arguments.items() if key in properties}
+                        missing = required.difference(filtered)
+                        if missing:
+                            raise MekoToolUnavailable(
+                                f"Meko tool '{tool_name}' requires unsupported input fields."
+                            )
+                        result = await session.call_tool(tool_name, filtered)
+                        if getattr(result, "isError", False):
+                            raise MekoUnavailable(f"Meko tool '{tool_name}' returned an error.")
+                        structured = getattr(result, "structuredContent", None)
+                        if structured is not None:
+                            return structured
+                        for block in getattr(result, "content", []) or []:
+                            text = getattr(block, "text", None)
+                            if text:
+                                try:
+                                    return json.loads(text)
+                                except (TypeError, json.JSONDecodeError):
+                                    return {"text": text}
+                        return {}
         except MekoUnavailable:
             raise
         except Exception as exc:
@@ -217,23 +225,25 @@ class MekoMCPClient:
 
         async def discover():
             from mcp import ClientSession
-            from mcp.client.streamable_http import streamablehttp_client
+            from mcp.client.streamable_http import streamable_http_client
 
-            async with streamablehttp_client(
-                self.settings.mcp_url,
+            async with httpx.AsyncClient(
                 headers={
                     "Authorization": f"Bearer {self.settings.api_key}",
                     "User-Agent": "MEMORA-AI/1.0",
                 },
-                timeout=self.settings.timeout,
-                sse_read_timeout=self.settings.timeout,
-            ) as (read_stream, write_stream, _get_session_id):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    response = await session.list_tools()
-                    return [
-                        {"name": tool.name, "description": tool.description,
-                         "input_schema": tool.inputSchema}
+                timeout=httpx.Timeout(self.settings.timeout, read=self.settings.timeout),
+            ) as http_client:
+                async with streamable_http_client(
+                    self.settings.mcp_url,
+                    http_client=http_client,
+                ) as (read_stream, write_stream, _get_session_id):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        response = await session.list_tools()
+                        return [
+                            {"name": tool.name, "description": tool.description,
+                             "input_schema": tool.inputSchema}
                         for tool in response.tools
                     ]
 
@@ -450,13 +460,16 @@ def extract_search_hits(payload: Any, source: str) -> list[dict[str, Any]]:
             and metadata.get("memora_verified") is True
             and metadata.get("review_status") == "approved"
         )
-        if source == "memory" and (solution or text):
+        if source == "memory" and (solution or text or metadata.get("source_key")):
             cosine = item.get(
                 "raw_similarity_score",
                 item.get("similarity_score", item.get("similarity")),
             )
             output.append({
                 "id": str(item.get("id") or metadata.get("source_key") or ""),
+                "remote_ids": [item[key] for key in ("id", "memory_id")
+                               if key in item and item[key] is not None],
+                "source_marker": parsed.get("source_key"),
                 "title": str(title),
                 "problem_pattern": str(item.get("problem_pattern") or metadata.get("problem_pattern") or parsed.get("problem_pattern") or ""),
                 "solution": str(solution or text),

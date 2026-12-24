@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, setStoredToken } from "../api";
 
-export default function AuthView({ needsBootstrap, onAuthenticated }) {
+export default function AuthView({ needsBootstrap, sessionNotice = "", onAuthenticated }) {
   const [mode, setMode] = useState(needsBootstrap ? "bootstrap" : "login");
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
@@ -85,6 +85,7 @@ export default function AuthView({ needsBootstrap, onAuthenticated }) {
           </div>
         )}
 
+        {sessionNotice && <div className="result-message result-warning auth-banner">{sessionNotice}</div>}
         {error && <div className="alert alert-error">{error}</div>}
 
         <form className="ticket-form" onSubmit={handleSubmit}>

@@ -89,6 +89,7 @@ export default function ActivitiesPage({ selectedTicketId, onClearTicket }) {
       <section className="content-card">
         <div className="ticket-toolbar">
           <input
+            aria-label="Filter by ticket ID"
             className="search-input"
             type="number"
             min="1"
@@ -100,6 +101,7 @@ export default function ActivitiesPage({ selectedTicketId, onClearTicket }) {
             }}
           />
           <select
+            aria-label="Filter by agent name"
             className="filter-select"
             value={agentFilter}
             onChange={(e) => setAgentFilter(e.target.value)}
@@ -112,6 +114,7 @@ export default function ActivitiesPage({ selectedTicketId, onClearTicket }) {
             ))}
           </select>
           <select
+            aria-label="Filter by activity status"
             className="filter-select"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}

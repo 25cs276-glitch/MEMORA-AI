@@ -1,9 +1,9 @@
 import json
 import os
 import re
-import socket
-import urllib.error
-import urllib.request
+import time
+
+from agents.ollama_client import OllamaClient
 
 
 class SolutionAgent:
@@ -65,12 +65,16 @@ class SolutionAgent:
         ollama_url: str | None = None,
         model: str | None = None,
         timeout: int | None = None,
+        ollama_client: OllamaClient | None = None,
     ):
-        self.ollama_url = ollama_url or os.getenv(
-            "OLLAMA_URL", "http://localhost:11434/api/generate"
+        self.client = ollama_client or OllamaClient(
+            ollama_url=ollama_url,
+            model=model,
+            timeout=timeout,
         )
-        self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
-        self.timeout = int(timeout or os.getenv("OLLAMA_TIMEOUT", "90"))
+        self.ollama_url = self.client.ollama_url
+        self.model = self.client.model
+        self.timeout = self.client.timeout
 
     def extract_attempted_actions(self, description: str):
         text = (description or "").lower()
@@ -80,52 +84,21 @@ class SolutionAgent:
                 attempted.append(action)
         return attempted
 
-    def call_ollama(self, system_prompt: str, prompt: str) -> str:
-        if os.getenv("MEMORA_OLLAMA_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
-            raise ConnectionError("Ollama is disabled for this deployment.")
-        payload = {
-            "model": self.model,
-            "system": system_prompt,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": 0.1,
-                "num_predict": 450,
-            },
-        }
+    def auth_headers(self) -> dict:
+        return self.client.auth_headers()
 
-        request = urllib.request.Request(
-            self.ollama_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+    def open_url(self, request, timeout):
+        return OllamaClient.open_url(request, timeout)
+
+    def call_ollama(self, system_prompt: str, prompt: str, timeout: float | None = None) -> str:
+        return self.client.generate(
+            system_prompt=system_prompt,
+            prompt=prompt,
+            timeout=timeout or self.timeout,
+            num_predict=450,
+            temperature=0.1,
+            open_fn=self.open_url,
         )
-
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw_body = response.read().decode("utf-8")
-        except (TimeoutError, socket.timeout) as exc:
-            raise TimeoutError(
-                f"Ollama request timed out after {self.timeout}s."
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise ConnectionError(
-                f"Ollama service is unavailable at {self.ollama_url}: {exc.reason}"
-            ) from exc
-
-        try:
-            result = json.loads(raw_body)
-        except json.JSONDecodeError as exc:
-            raise ValueError("Ollama returned invalid JSON.") from exc
-
-        if isinstance(result, dict) and result.get("error"):
-            raise RuntimeError(f"Ollama model error: {result['error']}")
-
-        solution = (result.get("response", "") if isinstance(result, dict) else "").strip()
-        if not solution:
-            raise ValueError("Ollama returned an empty response.")
-
-        return solution
 
     def validate_solution(
         self,
@@ -269,6 +242,7 @@ Return only the user-facing solution with no internal notes.
             )
 
             ticket_context = f"{title} {description}"
+            deadline = time.monotonic() + self.timeout
             solution = self.clean_solution(self.call_ollama(system_prompt, prompt))
             validation = self.validate_solution(
                 solution, category, attempted_actions, ticket_context=ticket_context
@@ -286,8 +260,11 @@ Return only the user-facing solution with no internal notes.
                     "and an Escalation section. Do not repeat completed actions or include unsafe steps."
                 )
 
+                remaining = deadline - time.monotonic()
+                if remaining < 5:
+                    raise TimeoutError("No time left for a correction attempt.")
                 corrected_solution = self.clean_solution(
-                    self.call_ollama(system_prompt, correction_prompt)
+                    self.call_ollama(system_prompt, correction_prompt, timeout=remaining)
                 )
                 corrected_validation = self.validate_solution(
                     corrected_solution,
@@ -340,5 +317,5 @@ Return only the user-facing solution with no internal notes.
                 "requires_investigation": True,
                 "generated": False,
                 "generation_method": "fallback",
-                "error": str(error),
+                "error": type(error).__name__,
             }

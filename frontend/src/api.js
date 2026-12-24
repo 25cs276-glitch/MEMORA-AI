@@ -2,6 +2,11 @@ const API_BASE =
   import.meta.env.VITE_API_BASE_URL?.trim() || "http://127.0.0.1:8000";
 
 const TOKEN_KEY = "memora_auth_token";
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
 
 export function getStoredToken() {
   return localStorage.getItem(TOKEN_KEY) || "";
@@ -40,9 +45,19 @@ async function request(path, options = {}) {
   if (!response.ok) {
     if (response.status === 401 && token) {
       setStoredToken("");
+      if (unauthorizedHandler) {
+        unauthorizedHandler();
+      }
     }
-    const err = new Error(data?.detail || `Request failed (${response.status})`);
+    const detail = data?.detail;
+    const validationMessage = Array.isArray(detail)
+      ? detail.map((item) => item?.msg).filter((item) => typeof item === "string").join("; ") : "";
+    const message = typeof detail === "string" ? detail
+      : typeof detail?.message === "string" ? detail.message
+      : validationMessage || `Request failed (${response.status})`;
+    const err = new Error(message);
     err.status = response.status;
+    err.detail = detail;
     throw err;
   }
 

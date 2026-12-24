@@ -2,21 +2,21 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 import asyncio
 from datetime import datetime, timezone
+import importlib.util
 import logging
 import math
 import os
 import re
 import threading
-import urllib.error
-import urllib.request
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 from database import SessionLocal
+from embeddings import load_model
 from integrations.meko_client import (
     MekoMCPClient,
     MekoSettings,
@@ -26,8 +26,16 @@ from integrations.meko_client import (
     parse_approved_memory_text,
 )
 from integrations.meko_outbox import enqueue_approved_learning, process_one as process_meko_outbox_one
+from duplicate_memory import find_memory_match, lock_memory_creation
+from privacy import (
+    PUBLIC_TICKET_MEMORY_PROBLEM_NOTICE,
+    find_sensitive_categories,
+    public_memory_title,
+    redact_sensitive_text,
+)
 
 from agents.memory_retrieval_agent import MemoryRetrievalAgent
+from agents.ollama_client import OllamaClient
 from agents.orchestrator import MEMORAOrchestrator
 from agents.solution_agent import SolutionAgent
 from agents.ticket_analysis_agent import TicketAnalysisAgent
@@ -67,7 +75,10 @@ logging.basicConfig(
 logger = logging.getLogger("memora.api")
 
 DUPLICATE_PROBLEM_THRESHOLD = 0.85
-EMBEDDINGS_ENABLED = os.getenv("MEMORA_EMBEDDINGS_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+_EMBEDDINGS_REQUESTED = os.getenv("MEMORA_EMBEDDINGS_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+EMBEDDINGS_ENABLED = _EMBEDDINGS_REQUESTED and importlib.util.find_spec("fastembed") is not None
+if _EMBEDDINGS_REQUESTED and not EMBEDDINGS_ENABLED:
+    logger.warning("fastembed is not installed; semantic embeddings are disabled.")
 EMBEDDING_MODEL_NAME = os.getenv(
     "EMBEDDING_MODEL",
     "sentence-transformers/all-MiniLM-L6-v2",
@@ -81,22 +92,21 @@ _embedding_cache_lock = threading.Lock()
 
 
 def get_embedding_model():
-    """Lazily load and cache SentenceTransformer only when embeddings are enabled."""
+    """Lazily load and cache FastEmbed ONNX model only when embeddings are enabled."""
     if not EMBEDDINGS_ENABLED:
-        raise RuntimeError("Sentence Transformer embeddings are disabled in this deployment.")
-    from sentence_transformers import SentenceTransformer
+        raise RuntimeError("Embeddings are disabled in this deployment.")
     global _embedding_model
     if _embedding_model is None:
         with _embedding_model_lock:
             if _embedding_model is None:
-                logger.info("Loading embedding model: %s", EMBEDDING_MODEL_NAME)
-                _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+                logger.info("Loading FastEmbed embedding model: %s", EMBEDDING_MODEL_NAME)
+                _embedding_model = load_model(EMBEDDING_MODEL_NAME)
                 logger.info("Embedding model loaded successfully.")
     return _embedding_model
 
 
 def generate_embedding(text_content: str) -> list[float] | None:
-    """Generate an embedding when enabled; otherwise return None."""
+    """Generate an embedding when enabled; otherwise fall back safely to None."""
     if not EMBEDDINGS_ENABLED:
         return None
     normalized = MemoryRetrievalAgent.normalize_text(text_content)
@@ -106,8 +116,12 @@ def generate_embedding(text_content: str) -> list[float] | None:
             _embedding_cache.move_to_end(normalized)
             return cached
 
-    model = get_embedding_model()
-    embedding = model.encode(normalized, normalize_embeddings=True).tolist()
+    try:
+        model = get_embedding_model()
+        embedding = model.encode(normalized, normalize_embeddings=True).tolist()
+    except Exception as exc:
+        logger.warning("Embedding generation failed (%s); falling back.", type(exc).__name__)
+        return None
 
     with _embedding_cache_lock:
         _embedding_cache[normalized] = embedding
@@ -145,8 +159,9 @@ memory_agent = MemoryRetrievalAgent(
     calculate_similarity=calculate_similarity,
     threshold=0.75,
 )
-ticket_analysis_agent = TicketAnalysisAgent()
-solution_agent = SolutionAgent()
+ollama_client = OllamaClient()
+ticket_analysis_agent = TicketAnalysisAgent(ollama_client=ollama_client)
+solution_agent = SolutionAgent(ollama_client=ollama_client)
 verification_agent = VerificationAgent()
 meko_settings = MekoSettings.from_env()
 meko_client = MekoMCPClient(meko_settings)
@@ -240,15 +255,49 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 # --------------------------------------------------
 # REQUEST SCHEMAS
 # --------------------------------------------------
+
+def _strip_required(value: str, field_name: str, min_len: int) -> str:
+    cleaned = (value or "").strip()
+    if len(cleaned) < min_len:
+        raise ValueError(f"{field_name} must be at least {min_len} non-whitespace characters.")
+    return cleaned
+
 
 class TicketCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     description: str = Field(min_length=5, max_length=5000)
     category: str = Field(min_length=1, max_length=100)
     priority: str | None = Field(default=None, max_length=20)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        return _strip_required(value, "title", 3)
+
+    @field_validator("description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        return _strip_required(value, "description", 5)
+
+    @field_validator("category")
+    @classmethod
+    def validate_category(cls, value: str) -> str:
+        return _strip_required(value, "category", 1)
 
 
 class TicketUpdate(BaseModel):
@@ -264,19 +313,41 @@ class MemoryCreate(BaseModel):
     solution: str = Field(min_length=5, max_length=8000)
     confidence: int = Field(default=80, ge=0, le=100)
     verified: bool = False
+    confirmed_distinct_memory_ids: list[int] = Field(default_factory=list, max_length=100)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        return _strip_required(value, "title", 3)
+
+    @field_validator("problem_pattern")
+    @classmethod
+    def validate_pattern(cls, value: str) -> str:
+        return _strip_required(value, "problem_pattern", 5)
+
+    @field_validator("solution")
+    @classmethod
+    def validate_solution(cls, value: str) -> str:
+        return _strip_required(value, "solution", 5)
 
 
 class TicketFeedback(BaseModel):
     action: str = Field(min_length=1, max_length=20)
     solution_text: str | None = Field(default=None, max_length=8000)
     reason: str | None = Field(default=None, max_length=1000)
+    confirmed_distinct_memory_ids: list[int] = Field(default_factory=list, max_length=100)
 
 
 class UserRegister(BaseModel):
     username: str = Field(min_length=3, max_length=80, pattern=r"^[a-zA-Z0-9_.\-]+$")
-    email: str = Field(min_length=5, max_length=150)
+    email: str = Field(min_length=5, max_length=150, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     full_name: str = Field(min_length=2, max_length=150)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str) -> str:
+        return _strip_required(value, "full_name", 2)
 
 
 class UserLogin(BaseModel):
@@ -379,7 +450,16 @@ def _serialize_user(user: User) -> dict:
     }
 
 
-def _serialize_ticket(ticket: Ticket, latest_solution: Solution | None = None) -> dict:
+def _is_staff_user(user: User | None) -> bool:
+    return user is None or user.role in TICKET_STAFF_ROLES
+
+
+def _serialize_ticket(
+    ticket: Ticket,
+    latest_solution: Solution | None = None,
+    *,
+    include_internal: bool = True,
+) -> dict:
     return {
         "id": ticket.id,
         "title": ticket.title,
@@ -387,7 +467,7 @@ def _serialize_ticket(ticket: Ticket, latest_solution: Solution | None = None) -
         "category": ticket.category,
         "priority": ticket.priority or "Medium",
         "status": ticket.status,
-        "matched_memory_id": ticket.matched_memory_id,
+        "matched_memory_id": ticket.matched_memory_id if include_internal else None,
         "created_by": ticket.created_by,
         "created_at": ticket.created_at,
         "updated_at": ticket.updated_at,
@@ -400,7 +480,9 @@ def _serialize_ticket(ticket: Ticket, latest_solution: Solution | None = None) -
                 "generation_method": latest_solution.generation_method,
                 "verified": latest_solution.verified,
                 "review_status": latest_solution.review_status,
-                "rejection_reason": latest_solution.rejection_reason,
+                "rejection_reason": (
+                    latest_solution.rejection_reason if include_internal else None
+                ),
                 "reviewed_at": latest_solution.reviewed_at,
             }
             if latest_solution
@@ -409,19 +491,49 @@ def _serialize_ticket(ticket: Ticket, latest_solution: Solution | None = None) -
     }
 
 
-def _serialize_memory(memory: CollectiveMemory, similarity_score: float | None = None) -> dict:
+def _serialize_memory(
+    memory: CollectiveMemory,
+    similarity_score: float | None = None,
+    *,
+    include_internal: bool = True,
+) -> dict:
+    is_ticket_sourced = memory.source_ticket_id is not None
+    title = (
+        memory.title
+        if include_internal
+        else public_memory_title(
+            memory.category,
+            memory.id,
+            raw_title=memory.title,
+            from_ticket=is_ticket_sourced,
+        )
+    )
+    problem_pattern = (
+        memory.problem_pattern
+        if include_internal
+        else (
+            PUBLIC_TICKET_MEMORY_PROBLEM_NOTICE
+            if is_ticket_sourced
+            else (redact_sensitive_text(memory.problem_pattern) or "")
+        )
+    )
+    solution_value = (
+        memory.solution
+        if include_internal
+        else (redact_sensitive_text(memory.solution) or "")
+    )
     payload = {
         "id": memory.id,
-        "title": memory.title,
-        "problem_pattern": memory.problem_pattern,
+        "title": title,
+        "problem_pattern": problem_pattern,
         "category": memory.category,
-        "solution": memory.solution,
+        "solution": solution_value,
         "confidence": memory.confidence,
         "verified": memory.verified,
         "has_embedding": MemoryRetrievalAgent._is_valid_embedding(memory.embedding),
-        "source_ticket_id": memory.source_ticket_id,
+        "source_ticket_id": memory.source_ticket_id if include_internal else None,
         "source": "postgres_fallback",
-        "approved_by": memory.approved_by,
+        "approved_by": memory.approved_by if include_internal else None,
         "usage_count": memory.usage_count or 0,
         "created_at": memory.created_at,
         "updated_at": memory.updated_at,
@@ -431,32 +543,59 @@ def _serialize_memory(memory: CollectiveMemory, similarity_score: float | None =
     return payload
 
 
-def _serialize_activity(activity: AgentActivity) -> dict:
+_PUBLIC_ACTIVITY_DETAIL_KEYS = frozenset({
+    "category",
+    "priority",
+    "decision",
+    "verified",
+    "memory_found",
+    "pipeline_status",
+    "memory_source",
+    "source",
+    "requires_investigation",
+    "generated",
+    "generation_method",
+})
+
+
+def _serialize_activity(activity: AgentActivity, *, include_internal: bool = True) -> dict:
+    agent_name = activity.agent_name
+    error_message = activity.error_message
+    details = activity.details
+    if not include_internal:
+        if isinstance(agent_name, str) and agent_name.startswith("Human Reviewer ("):
+            agent_name = "Human Reviewer"
+        if error_message:
+            error_message = "Internal processing issue"
+        if isinstance(details, dict):
+            details = {
+                key: value
+                for key, value in details.items()
+                if key in _PUBLIC_ACTIVITY_DETAIL_KEYS
+            }
     return {
         "id": activity.id,
         "ticket_id": activity.ticket_id,
-        "agent_name": activity.agent_name,
+        "agent_name": agent_name,
         "action": activity.action,
         "status": activity.status or "success",
         "duration_ms": activity.duration_ms,
-        "error_message": activity.error_message,
-        "details": activity.details,
+        "error_message": error_message,
+        "details": details,
         "created_at": activity.created_at,
     }
 
 
-def _check_ollama_status() -> dict:
-    if os.getenv("MEMORA_OLLAMA_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
-        return {"reachable": False, "enabled": False, "model": solution_agent.model}
-    tags_url = solution_agent.ollama_url.replace("/api/generate", "/api/tags")
-    tags_url = tags_url.replace("://localhost:", "://127.0.0.1:")
-    try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        req = urllib.request.Request(tags_url, method="GET")
-        with opener.open(req, timeout=1.0) as resp:
-            return {"reachable": resp.status == 200, "model": solution_agent.model}
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return {"reachable": False, "model": solution_agent.model}
+def _check_ollama_status(*, include_admin_details: bool = False) -> dict:
+    status_info = solution_agent.client.check_status(timeout=3.0)
+    if include_admin_details:
+        return status_info
+    return {
+        "enabled": status_info["enabled"],
+        "reachable": status_info["reachable"],
+        "model": status_info["model"],
+        "model_available": status_info["model_available"],
+    }
 
 
 # --------------------------------------------------
@@ -478,11 +617,13 @@ def api_status():
         "application": "MEMORA AI",
         "backend": "connected",
         "embedding_model": EMBEDDING_MODEL_NAME if EMBEDDINGS_ENABLED else None,
+        "embeddings_enabled": EMBEDDINGS_ENABLED,
+        "embeddings_ready": _embedding_model is not None,
         "generation_model": solution_agent.model,
         "ollama": _check_ollama_status(),
         "memory_provider": {
             "primary": "Meko",
-            "fallback": "PostgreSQL CollectiveMemory" if EMBEDDINGS_ENABLED else None,
+            "fallback": "PostgreSQL CollectiveMemory",
             **meko_settings.public_status(),
         },
         "message": "MEMORA AI is ready!",
@@ -754,11 +895,12 @@ def get_system_config(
     _user: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
 ):
     return {
-        "embedding_model": EMBEDDING_MODEL_NAME,
+        "embedding_model": EMBEDDING_MODEL_NAME if EMBEDDINGS_ENABLED else None,
+        "embeddings_enabled": EMBEDDINGS_ENABLED,
+        "embeddings_ready": _embedding_model is not None,
         "generation_model": solution_agent.model,
-        "ollama_url": solution_agent.ollama_url,
         "ollama_timeout_seconds": solution_agent.timeout,
-        "ollama": _check_ollama_status(),
+        "ollama": _check_ollama_status(include_admin_details=True),
         "retrieval_threshold": memory_agent.threshold,
         "verification_threshold": 0.78,
         "duplicate_problem_threshold": DUPLICATE_PROBLEM_THRESHOLD,
@@ -774,7 +916,8 @@ def get_system_config(
 @app.get("/api/integrations/meko/status")
 def get_meko_integration_status(
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_roles("Administrator", "Reviewer", "Support Agent")),
+    _: None = Depends(enforce_rate_limit("meko_status", max_requests=20, window_seconds=60)),
 ):
     queue = {"available": True, "pending": 0, "retry": 0, "failed": 0,
              "succeeded": 0, "shared": 0}
@@ -791,7 +934,7 @@ def get_meko_integration_status(
         db.rollback()
         queue["available"] = False
     connection = {"checked": False, "connected": None, "available_tools": [],
-                  "datapack_verified": None}
+                  "discoverable": None, "datapack_verified": None}
     if meko_settings.configured:
         connection["checked"] = True
         try:
@@ -802,42 +945,17 @@ def get_meko_integration_status(
                 "memory_search", "memory_promote", "conversation_create",
                 "conversation_add_message", "datapack_describe",
             }))
-            if "datapack_describe" in names:
-                if "conversation_create" not in names:
-                    raise MekoUnavailable(
-                        "Meko does not expose conversation_create for datapack verification."
-                    )
-                conversation = meko_client.create_conversation(
-                    "memora-ai-integration-status",
-                    "MEMORA integration status check",
-                    metadata={"source": "MEMORA-AI", "purpose": "status-check"},
-                )
-                conversation_id = extract_conversation_id(conversation)
-                if not conversation_id:
-                    raise MekoUnavailable(
-                        "Meko conversation_create did not return a UUID identifier."
-                    )
-                details = meko_client.call("datapack_describe", {
-                    "datapack_id": meko_settings.datapack_id,
-                    "include_status": False,
-                    "conversation_id": conversation_id,
-                })
-                connection["connected"] = not bool(
-                    isinstance(details, dict) and (details.get("error") or details.get("detail"))
-                )
-                described = details.get("datapack", details) if isinstance(details, dict) else {}
-                if isinstance(described, dict):
-                    returned_id = described.get("id") or described.get("datapack_id")
-                    connection["datapack_verified"] = (
-                        str(returned_id) == meko_settings.datapack_id if returned_id else None
-                    )
-            else:
-                connection["connected"] = True
+            # Discovery establishes tool availability only. Verifying a datapack
+            # requires a separate operation and must not create conversations on GET.
+            connection["discoverable"] = True
         except Exception as exc:
-            connection["connected"] = False
+            connection["discoverable"] = False
             connection["error"] = type(exc).__name__
+    status_payload = dict(meko_settings.public_status())
+    if getattr(meko_settings, "datapack_id", None):
+        status_payload["datapack_id"] = meko_settings.datapack_id
     return {
-        **meko_settings.public_status(),
+        **status_payload,
         "primary_memory_provider": "Meko",
         "fallback_memory_provider": "PostgreSQL CollectiveMemory",
         "queue": queue,
@@ -987,6 +1105,16 @@ def create_ticket(
         db.commit()
         db.refresh(new_ticket)
 
+        is_staff = _is_staff_user(current_user)
+        public_solution_details = (
+            solution_result
+            if is_staff
+            else {
+                key: value
+                for key, value in solution_result.items()
+                if key not in {"error", "validation", "previously_attempted_actions"}
+            }
+        )
         return {
             "message": "Ticket created successfully",
             "ticket_id": new_ticket.id,
@@ -995,16 +1123,35 @@ def create_ticket(
             "priority": new_ticket.priority,
             "status": new_ticket.status,
             "memory_found": orchestrator_result["memory_found"],
-            "matched_memory_id": matched_memory_id,
-            "meko_memory_id": orchestrator_result.get("meko_memory_id"),
+            "matched_memory_id": matched_memory_id if (is_verified_memory or is_staff) else None,
+            "meko_memory_id": orchestrator_result.get("meko_memory_id") if is_staff else None,
             "memory_source": orchestrator_result.get("memory_source", "postgres_fallback"),
-            "meko_status": orchestrator_result.get("meko_status", "disabled"),
-            "knowledge_base_hits": orchestrator_result.get("knowledge_base_hits", 0),
-            "matched_memory_title": orchestrator_result["matched_memory_title"],
+            "meko_status": orchestrator_result.get("meko_status", "disabled") if is_staff else None,
+            "knowledge_base_hits": orchestrator_result.get("knowledge_base_hits", 0) if is_staff else 0,
+            "matched_memory_title": (
+                orchestrator_result["matched_memory_title"]
+                if is_staff
+                else (
+                    public_memory_title(
+                        new_ticket.category,
+                        matched_memory_id,
+                        raw_title=orchestrator_result["matched_memory_title"],
+                        from_ticket=True,
+                    )
+                    if is_verified_memory
+                    else None
+                )
+            ),
             "similarity_score": orchestrator_result["similarity_score"],
-            "suggested_solution": orchestrator_result["suggested_solution"],
+            "similarity_score_kind": orchestrator_result.get("similarity_score_kind"),
+            "text_search_rank": orchestrator_result.get("text_search_rank"),
+            "suggested_solution": (
+                orchestrator_result["suggested_solution"]
+                if is_staff
+                else redact_sensitive_text(orchestrator_result["suggested_solution"])
+            ),
             "solution_source": orchestrator_result["solution_source"],
-            "solution_details": solution_result,
+            "solution_details": public_solution_details,
             "ticket_analysis": analysis_result,
             "verification": verification_result,
             "agent_runs": [
@@ -1013,7 +1160,11 @@ def create_ticket(
                     "action": run["action"],
                     "status": run["status"],
                     "duration_ms": run["duration_ms"],
-                    "error_message": run["error_message"],
+                    "error_message": (
+                        run["error_message"]
+                        if is_staff
+                        else ("Internal processing issue" if run["error_message"] else None)
+                    ),
                 }
                 for run in orchestrator_result["agent_runs"]
             ],
@@ -1079,7 +1230,8 @@ def get_tickets(
         if sol.ticket_id not in latest_by_ticket:
             latest_by_ticket[sol.ticket_id] = sol
 
-    return [_serialize_ticket(t, latest_by_ticket.get(t.id)) for t in tickets]
+    is_staff = _is_staff_user(current_user)
+    return [_serialize_ticket(t, latest_by_ticket.get(t.id), include_internal=is_staff) for t in tickets]
 
 
 @app.get("/api/tickets/{ticket_id}")
@@ -1092,7 +1244,8 @@ def get_ticket_detail(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if current_user.role not in TICKET_STAFF_ROLES and ticket.created_by != current_user.id:
+    is_staff = _is_staff_user(current_user)
+    if not is_staff and ticket.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied for this ticket")
 
     latest_solution = get_latest_solution_record(db, ticket.id)
@@ -1105,10 +1258,19 @@ def get_ticket_detail(
             .filter(CollectiveMemory.id == ticket.matched_memory_id)
             .first()
         )
-        if mem:
+        if mem and (is_staff or mem.verified):
             matched_memory = {
                 "id": mem.id,
-                "title": mem.title,
+                "title": (
+                    mem.title
+                    if is_staff
+                    else public_memory_title(
+                        mem.category,
+                        mem.id,
+                        raw_title=mem.title,
+                        from_ticket=mem.source_ticket_id is not None,
+                    )
+                ),
                 "category": mem.category,
                 "confidence": mem.confidence,
                 "verified": mem.verified,
@@ -1121,11 +1283,13 @@ def get_ticket_detail(
         .all()
     )
 
-    data = _serialize_ticket(ticket, latest_solution)
+    data = _serialize_ticket(ticket, latest_solution, include_internal=is_staff)
     data["matched_memory"] = matched_memory
-    data["agent_solution_text"] = agent_solution_text
-    data["agent_solution_details"] = agent_solution_details
-    data["activities"] = [_serialize_activity(a) for a in activities]
+    data["agent_solution_text"] = (
+        agent_solution_text if is_staff else redact_sensitive_text(agent_solution_text)
+    )
+    data["agent_solution_details"] = agent_solution_details if is_staff else None
+    data["activities"] = [_serialize_activity(a, include_internal=is_staff) for a in activities]
     return data
 
 
@@ -1177,7 +1341,7 @@ def update_ticket(
 
     db.commit()
     db.refresh(ticket)
-    return _serialize_ticket(ticket, get_latest_solution_record(db, ticket.id))
+    return _serialize_ticket(ticket, get_latest_solution_record(db, ticket.id), include_internal=is_staff)
 
 
 @app.get("/api/tickets/{ticket_id}/activities")
@@ -1190,7 +1354,8 @@ def get_ticket_activities(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if current_user.role not in TICKET_STAFF_ROLES and ticket.created_by != current_user.id:
+    is_staff = _is_staff_user(current_user)
+    if not is_staff and ticket.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied for this ticket")
 
     activities = (
@@ -1202,13 +1367,29 @@ def get_ticket_activities(
     return {
         "ticket_id": ticket_id,
         "total_activities": len(activities),
-        "activities": [_serialize_activity(a) for a in activities],
+        "activities": [_serialize_activity(a, include_internal=is_staff) for a in activities],
     }
 
 
 # --------------------------------------------------
 # COLLECTIVE MEMORY ENDPOINTS
 # --------------------------------------------------
+
+def resolve_collective_memory(db, *, category, title, problem, solution, confirmed_ids):
+    try:
+        existing, review_ids, reason = find_memory_match(
+            db, category=category, title=title, problem=problem, solution=solution,
+            search=memory_agent.retrieve_text_memory, confirmed_ids=confirmed_ids,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail='Memory matching is unavailable.') from exc
+    if reason:
+        raise HTTPException(status_code=409, detail={
+            'reason': reason, 'memory_ids': review_ids,
+            'message': 'Review the existing memories before approving this memory.',
+        })
+    return existing
+
 
 @app.post("/api/memories")
 def create_memory(
@@ -1230,12 +1411,32 @@ def create_memory(
         )
 
     try:
+        if memory.verified:
+            sensitive = find_sensitive_categories(
+                f"{memory.title}\n{memory.problem_pattern}\n{memory.solution}"
+            )
+            if sensitive:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "Remove sensitive personal information or credentials "
+                        f"({', '.join(sensitive)}) before saving a verified shared memory."
+                    ),
+                )
+        existing = None
+        if memory.verified:
+            existing = resolve_collective_memory(
+                db, category=memory.category, title=memory.title, problem=memory.problem_pattern,
+                solution=memory.solution, confirmed_ids=memory.confirmed_distinct_memory_ids,
+            )
+        else:
+            lock_memory_creation(db)
         memory_text = MemoryRetrievalAgent.normalize_text(
             f"{memory.title}. {memory.problem_pattern}"
         )
         memory_embedding = generate_embedding(memory_text)
 
-        new_memory = CollectiveMemory(
+        new_memory = existing or CollectiveMemory(
             title=memory.title.strip(),
             problem_pattern=memory.problem_pattern.strip(),
             category=memory.category.strip() if memory.category else None,
@@ -1245,13 +1446,14 @@ def create_memory(
             embedding=memory_embedding,
             approved_by=current_user.id if memory.verified else None,
         )
-        db.add(new_memory)
+        if not existing:
+            db.add(new_memory)
         db.flush()
 
         db.add(
             MemoryAudit(
                 memory_id=new_memory.id,
-                action="manual_create",
+                action="manual_reused" if existing else "manual_create",
                 new_solution=new_memory.solution,
                 new_confidence=new_memory.confidence,
                 actor_id=current_user.id,
@@ -1288,10 +1490,13 @@ def get_memories(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
+    is_staff = _is_staff_user(current_user)
     query = db.query(CollectiveMemory)
-    if verified is not None:
+    if not is_staff:
+        query = query.filter(CollectiveMemory.verified.is_(True))
+    elif verified is not None:
         query = query.filter(CollectiveMemory.verified.is_(verified))
     if category and category != "all":
         query = query.filter(CollectiveMemory.category == category)
@@ -1300,7 +1505,7 @@ def get_memories(
     memories = (
         query.order_by(CollectiveMemory.id.desc()).offset(offset).limit(limit).all()
     )
-    return [_serialize_memory(m) for m in memories]
+    return [_serialize_memory(m, include_internal=is_staff) for m in memories]
 
 
 @app.get("/api/memories/search")
@@ -1311,6 +1516,7 @@ def search_memories(
     _user: User = Depends(get_current_user),
 ):
     try:
+        is_staff = _is_staff_user(_user)
         query = MemoryRetrievalAgent.normalize_text(q)
         if not query:
             raise HTTPException(status_code=400, detail="Search query cannot be empty")
@@ -1324,23 +1530,52 @@ def search_memories(
                 def to_meko_results(hits):
                     mapped = []
                     for hit in hits:
-                        if not hit.get("verified") or not hit.get("id"):
+                        if not hit.get("verified") or not hit.get("id") or not str(hit.get("solution") or "").strip():
                             continue
                         metadata = hit.get("metadata") or {}
                         try:
                             score = float(hit.get("score"))
                         except (TypeError, ValueError):
                             score = None
+                        raw_title = hit.get("title") or "Approved Meko memory"
+                        raw_problem = hit.get("problem_pattern") or metadata.get("problem_pattern") or ""
+                        raw_solution = hit.get("solution")
+                        is_ticket_sourced = bool(
+                            metadata.get("source_ticket_id") is not None
+                            or metadata.get("from_ticket")
+                            or str(metadata.get("source_key") or "").startswith("memora-ticket-")
+                        )
                         mapped.append({
                             "id": f"meko:{hit['id']}",
-                            "title": hit.get("title") or "Approved Meko memory",
-                            "problem_pattern": hit.get("problem_pattern") or metadata.get("problem_pattern") or "",
+                            "title": (
+                                raw_title
+                                if is_staff
+                                else public_memory_title(
+                                    metadata.get("category"),
+                                    hit["id"],
+                                    raw_title=raw_title,
+                                    from_ticket=is_ticket_sourced,
+                                )
+                            ),
+                            "problem_pattern": (
+                                raw_problem
+                                if is_staff
+                                else (
+                                    PUBLIC_TICKET_MEMORY_PROBLEM_NOTICE
+                                    if is_ticket_sourced
+                                    else (redact_sensitive_text(raw_problem) or "")
+                                )
+                            ),
                             "category": metadata.get("category"),
-                            "solution": hit.get("solution"),
+                            "solution": (
+                                raw_solution
+                                if is_staff
+                                else (redact_sensitive_text(raw_solution) or "")
+                            ),
                             "confidence": metadata.get("confidence", 100),
                             "verified": True,
                             "has_embedding": True,
-                            "source_ticket_id": metadata.get("source_ticket_id"),
+                            "source_ticket_id": metadata.get("source_ticket_id") if is_staff else None,
                             "usage_count": 0,
                             "similarity_score": score,
                             "source": "meko_shared_knowledge" if hit.get("shared") else "meko_memory",
@@ -1359,43 +1594,54 @@ def search_memories(
             except MekoUnavailable as exc:
                 logger.info("Meko Memory Center search unavailable (%s); using PostgreSQL fallback.", type(exc).__name__)
 
-        if not EMBEDDINGS_ENABLED:
-            logger.info(
-                "Meko returned no verified result; PostgreSQL semantic fallback is disabled."
+        if EMBEDDINGS_ENABLED:
+            memories = (
+                db.query(CollectiveMemory)
+                .filter(CollectiveMemory.verified.is_(True))
+                .all()
             )
-            return []
+            if not memories:
+                return []
+            query_embedding = generate_embedding(query)
+            if query_embedding is not None:
+                results = []
+                updated = False
+                for memory in memories:
+                    had_valid = MemoryRetrievalAgent._is_valid_embedding(memory.embedding)
+                    memory_embedding = ensure_memory_embedding(memory)
+                    if not had_valid:
+                        updated = True
+                    if memory_embedding is None:
+                        continue
+                    try:
+                        similarity = calculate_similarity(query_embedding, memory_embedding)
+                        if not math.isfinite(similarity):
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                    results.append(_serialize_memory(memory, similarity_score=similarity, include_internal=is_staff))
+                if updated:
+                    db.commit()
+                results.sort(key=lambda item: item["similarity_score"], reverse=True)
+                for item in results:
+                    item["source"] = "postgres_fallback"
+                    item["similarity_score_kind"] = "cosine"
+                return results[:limit]
 
-        query_embedding = generate_embedding(query)
-        memories = (
-            db.query(CollectiveMemory)
-            .filter(CollectiveMemory.verified.is_(True))
-            .all()
-        )
-
+        fallback = memory_agent.retrieve_text_memory(query, db, limit=limit)
         results = []
-        updated = False
-        for memory in memories:
-            had_valid = MemoryRetrievalAgent._is_valid_embedding(memory.embedding)
-            memory_embedding = ensure_memory_embedding(memory)
-            if not had_valid:
-                updated = True
-
-            try:
-                similarity = calculate_similarity(query_embedding, memory_embedding)
-                if not math.isfinite(similarity):
-                    continue
-            except (ValueError, TypeError):
-                continue
-
-            results.append(_serialize_memory(memory, similarity_score=similarity))
-
-        if updated:
-            db.commit()
-
-        results.sort(key=lambda item: item["similarity_score"], reverse=True)
-        for item in results:
+        for match in fallback.get("matches", []):
+            item = _serialize_memory(match["memory"], include_internal=is_staff)
             item["source"] = "postgres_fallback"
-        return results[:limit]
+            item["similarity_score"] = None
+            item["similarity_score_kind"] = (
+                "postgres_exact_match"
+                if fallback.get("exact_match") and match["memory"].id == fallback["memory"].id
+                else "postgres_text_rank"
+            )
+            item["text_search_rank"] = match["text_search_rank"]
+            results.append(item)
+        return results
 
     except HTTPException:
         db.rollback()
@@ -1412,6 +1658,7 @@ def get_memory_detail(
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
+    is_staff = _is_staff_user(_user)
     if memory_id.startswith("meko:"):
         external_id = memory_id.removeprefix("meko:")
         if not meko_settings.configured:
@@ -1441,24 +1688,56 @@ def get_memory_detail(
         except Exception:
             db.rollback()
             outbox = None
-        local_memory_id = outbox.memory_id if outbox else None
+        local_memory_id = outbox.memory_id if outbox else metadata.get("local_memory_id")
         audits = (
             db.query(MemoryAudit)
             .filter(MemoryAudit.memory_id == local_memory_id)
             .order_by(MemoryAudit.id.desc())
             .all()
-            if local_memory_id else []
+            if (local_memory_id and is_staff) else []
+        )
+        raw_title = item.get("title") or metadata.get("title") or parsed_text.get("title") or "Approved Meko memory"
+        raw_problem = item.get("problem_pattern") or metadata.get("problem_pattern") or parsed_text.get("problem_pattern") or ""
+        raw_solution = item.get("solution") or metadata.get("solution") or parsed_text.get("solution") or item.get("text") or ""
+        is_ticket_sourced = bool(
+            outbox is not None
+            or metadata.get("source_ticket_id") is not None
+            or metadata.get("from_ticket")
+            or str(metadata.get("source_key") or "").startswith("memora-ticket-")
         )
         return {
             "id": memory_id,
-            "title": item.get("title") or metadata.get("title") or parsed_text.get("title") or "Approved Meko memory",
-            "problem_pattern": item.get("problem_pattern") or metadata.get("problem_pattern") or parsed_text.get("problem_pattern") or "",
+            "title": (
+                raw_title
+                if is_staff
+                else public_memory_title(
+                    item.get("category") or metadata.get("category"),
+                    external_id,
+                    raw_title=raw_title,
+                    from_ticket=is_ticket_sourced,
+                )
+            ),
+            "problem_pattern": (
+                raw_problem
+                if is_staff
+                else (
+                    PUBLIC_TICKET_MEMORY_PROBLEM_NOTICE
+                    if is_ticket_sourced
+                    else (redact_sensitive_text(raw_problem) or "")
+                )
+            ),
             "category": item.get("category") or metadata.get("category"),
-            "solution": item.get("solution") or metadata.get("solution") or parsed_text.get("solution") or item.get("text") or "",
+            "solution": (
+                raw_solution
+                if is_staff
+                else (redact_sensitive_text(raw_solution) or "")
+            ),
             "confidence": metadata.get("confidence", 100),
             "verified": True,
             "has_embedding": True,
-            "source_ticket_id": metadata.get("source_ticket_id"),
+            "source_ticket_id": (
+                metadata.get("source_ticket_id") or (outbox.ticket_id if outbox else None)
+            ) if is_staff else None,
             "source": "meko_shared_knowledge" if (
                 item.get("shared") is True or item.get("promoted") is True
                 or metadata.get("shared") is True or metadata.get("promoted") is True
@@ -1480,7 +1759,7 @@ def get_memory_detail(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Collective memory not found") from exc
     memory = db.query(CollectiveMemory).filter(CollectiveMemory.id == memory_id).first()
-    if not memory:
+    if not memory or (not is_staff and not memory.verified):
         raise HTTPException(status_code=404, detail="Collective memory not found")
 
     audits = (
@@ -1488,15 +1767,16 @@ def get_memory_detail(
         .filter(MemoryAudit.memory_id == memory_id)
         .order_by(MemoryAudit.id.desc())
         .all()
+        if is_staff else []
     )
 
     source_ticket = None
-    if memory.source_ticket_id:
+    if is_staff and memory.source_ticket_id:
         t = db.query(Ticket).filter(Ticket.id == memory.source_ticket_id).first()
         if t:
             source_ticket = {"id": t.id, "title": t.title, "category": t.category}
 
-    payload = _serialize_memory(memory)
+    payload = _serialize_memory(memory, include_internal=is_staff)
     payload["source_ticket"] = source_ticket
     payload["history"] = [
         {
@@ -1540,12 +1820,15 @@ def submit_ticket_feedback(
         if ticket.status == "resolved":
             raise HTTPException(status_code=400, detail="This ticket is already resolved")
 
+        if action == 'accepted':
+            lock_memory_creation(db)
         existing_approved = (
             db.query(Solution)
             .filter(
                 Solution.ticket_id == ticket.id,
                 Solution.review_status == "approved",
                 Solution.verified.is_(True),
+                Solution.generation_method.is_distinct_from("memory"),
             )
             .first()
         )
@@ -1563,6 +1846,16 @@ def submit_ticket_feedback(
                 raise HTTPException(
                     status_code=400,
                     detail="Please provide a human-reviewed solution.",
+                )
+
+            sensitive_solution = find_sensitive_categories(solution_text)
+            if sensitive_solution:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Remove sensitive customer information or credentials "
+                        f"({', '.join(sensitive_solution)}) from the solution before approving it."
+                    ),
                 )
 
             stored_solution, solution_details = get_latest_agent_solution(db, ticket_id)
@@ -1596,42 +1889,20 @@ def submit_ticket_feedback(
             )
             db.add(new_solution)
 
+            safe_memory_title = redact_sensitive_text(ticket.title) or ticket.title
+            safe_memory_problem = redact_sensitive_text(ticket.description) or ticket.description
+
             problem_text = MemoryRetrievalAgent.normalize_text(
-                f"{ticket.title}. {ticket.description}"
+                f"{safe_memory_title}. {safe_memory_problem}"
             )
             problem_embedding = generate_embedding(problem_text)
 
-            memories = (
-                db.query(CollectiveMemory)
-                .filter(CollectiveMemory.verified.is_(True))
-                .all()
+            matched_memory = resolve_collective_memory(
+                db, category=ticket.category, title=safe_memory_title, problem=safe_memory_problem,
+                solution=solution_text, confirmed_ids=feedback.confirmed_distinct_memory_ids,
             )
 
-            matched_memory = None
-            best_score = -1.0
-            for memory in memories:
-                memory_embedding = ensure_memory_embedding(memory)
-                try:
-                    problem_score = calculate_similarity(problem_embedding, memory_embedding)
-                except (ValueError, TypeError):
-                    continue
-
-                if (
-                    math.isfinite(problem_score)
-                    and _is_safe_duplicate_memory(ticket, memory, problem_score)
-                    and problem_score > best_score
-                ):
-                    best_score = problem_score
-                    matched_memory = memory
-
             if matched_memory:
-                prev_solution = matched_memory.solution
-                prev_conf = matched_memory.confidence or 0
-                matched_memory.solution = solution_text
-                matched_memory.confidence = min(prev_conf + 5, 100)
-                if not matched_memory.category and ticket.category:
-                    matched_memory.category = ticket.category
-                matched_memory.approved_by = reviewer.id
                 memory_id = matched_memory.id
                 memory_to_publish = matched_memory
 
@@ -1639,24 +1910,21 @@ def submit_ticket_feedback(
                     MemoryAudit(
                         memory_id=memory_id,
                         ticket_id=ticket.id,
-                        action="updated",
-                        previous_solution=prev_solution,
+                        action="reused",
                         new_solution=solution_text,
-                        previous_confidence=prev_conf,
                         new_confidence=matched_memory.confidence,
-                        similarity_score=round(best_score, 4),
                         actor_id=reviewer.id,
                         actor_name=reviewer.username,
-                        notes="Updated existing verified memory from approved human review.",
+                        notes="Reused an identical verified memory with the same approved solution.",
                     )
                 )
                 result_message = (
-                    "Existing verified memory updated with human-approved solution."
+                    "Existing verified memory reused for the approved solution."
                 )
             else:
                 new_memory = CollectiveMemory(
-                    title=ticket.title,
-                    problem_pattern=ticket.description,
+                    title=safe_memory_title,
+                    problem_pattern=safe_memory_problem,
                     category=ticket.category,
                     solution=solution_text,
                     confidence=90,
@@ -1700,9 +1968,8 @@ def submit_ticket_feedback(
                         "reviewer_username": reviewer.username,
                         "solution": solution_text,
                         "memory_id": memory_id,
-                        "duplicate_similarity": (
-                            round(best_score, 4) if matched_memory else None
-                        ),
+                        "duplicate_similarity": None,
+                        "duplicate_match_kind": "exact_text" if matched_memory else None,
                         "duplicate_threshold": DUPLICATE_PROBLEM_THRESHOLD,
                         "result": result_message,
                     },
@@ -1711,16 +1978,17 @@ def submit_ticket_feedback(
 
             # Queue Meko delivery in the same PostgreSQL transaction as the
             # approval, local memory update, audit and resolved ticket state.
-            enqueue_approved_learning(
-                db,
-                ticket_id=ticket.id,
-                memory_id=memory_to_publish.id,
-                actor_id=reviewer.id,
-                title=memory_to_publish.title,
-                problem_pattern=memory_to_publish.problem_pattern,
-                solution=memory_to_publish.solution,
-                category=memory_to_publish.category,
-            )
+            delivery = None
+            if matched_memory:
+                delivery = (db.query(MekoMemoryOutbox)
+                            .filter(MekoMemoryOutbox.memory_id == memory_to_publish.id)
+                            .order_by(MekoMemoryOutbox.id.desc()).first())
+            if delivery is None:
+                delivery = enqueue_approved_learning(
+                    db, ticket_id=ticket.id, memory_id=memory_to_publish.id, actor_id=reviewer.id,
+                    title=memory_to_publish.title, problem_pattern=memory_to_publish.problem_pattern,
+                    solution=memory_to_publish.solution, category=memory_to_publish.category,
+                )
 
             db.commit()
             db.refresh(ticket)
@@ -1742,9 +2010,10 @@ def submit_ticket_feedback(
                 "verified": True,
                 "reviewed_by": reviewer.username,
                 "duplicate_memory": matched_memory is not None,
-                "duplicate_similarity": round(best_score, 4) if matched_memory else None,
+                "duplicate_similarity": None,
+                "duplicate_match_kind": "exact_text" if matched_memory else None,
                 "saved_solution": solution_text,
-                "meko_write_status": "pending",
+                "meko_write_status": delivery.status,
             }
 
         # REJECT SOLUTION (never modifies CollectiveMemory)
@@ -1889,48 +2158,53 @@ def get_dashboard_stats(
     if current_user.role not in TICKET_STAFF_ROLES:
         ticket_query = ticket_query.filter(Ticket.created_by == current_user.id)
 
-    all_tickets = ticket_query.all()
-    total_tickets = len(all_tickets)
-    open_tickets = sum(1 for t in all_tickets if t.status == "open")
-    resolved_tickets = sum(1 for t in all_tickets if t.status == "resolved")
-    pending_reviews = sum(1 for t in all_tickets if t.status == "needs_human_review")
-
     category_dist: dict[str, int] = {}
     status_dist: dict[str, int] = {}
     priority_dist: dict[str, int] = {}
-    for t in all_tickets:
-        cat = t.category or "Uncategorized"
-        st = t.status or "unknown"
-        pr = t.priority or "Medium"
-        category_dist[cat] = category_dist.get(cat, 0) + 1
-        status_dist[st] = status_dist.get(st, 0) + 1
-        priority_dist[pr] = priority_dist.get(pr, 0) + 1
+    total_tickets = open_tickets = resolved_tickets = pending_reviews = 0
+    ticket_groups = ticket_query.with_entities(
+        Ticket.category, Ticket.status, Ticket.priority, func.count(Ticket.id)
+    ).group_by(Ticket.category, Ticket.status, Ticket.priority)
+    for category, status, priority, count in ticket_groups:
+        total_tickets += count
+        open_tickets += count if status == "open" else 0
+        resolved_tickets += count if status == "resolved" else 0
+        pending_reviews += count if status == "needs_human_review" else 0
+        cat, st, pr = category or "Uncategorized", status or "unknown", priority or "Medium"
+        category_dist[cat] = category_dist.get(cat, 0) + count
+        status_dist[st] = status_dist.get(st, 0) + count
+        priority_dist[pr] = priority_dist.get(pr, 0) + count
 
-    total_memories = db.query(CollectiveMemory).count()
+    is_staff = _is_staff_user(current_user)
     verified_memories = (
         db.query(CollectiveMemory).filter(CollectiveMemory.verified.is_(True)).count()
     )
+    total_memories = db.query(CollectiveMemory).count() if is_staff else verified_memories
     with_embeddings = (
-        db.query(CollectiveMemory).filter(CollectiveMemory.embedding.isnot(None)).count()
+        db.query(CollectiveMemory).filter(
+            CollectiveMemory.verified.is_(True) if not is_staff else True,
+            CollectiveMemory.embedding.isnot(None),
+        ).count()
     )
     total_reuses = (
-        db.query(func.coalesce(func.sum(CollectiveMemory.usage_count), 0)).scalar() or 0
+        db.query(func.coalesce(func.sum(CollectiveMemory.usage_count), 0))
+        .filter(CollectiveMemory.verified.is_(True) if not is_staff else True)
+        .scalar()
+        or 0
     )
 
-    retrieval_activities = (
-        db.query(AgentActivity)
-        .filter(AgentActivity.agent_name == "Memory Retrieval Agent")
-        .all()
+    # Stream only the JSON details needed for portable aggregation.
+    retrieval_query = db.query(AgentActivity.details).filter(
+        AgentActivity.agent_name == "Memory Retrieval Agent"
     )
-    retrieval_hits = sum(
-        1
-        for a in retrieval_activities
-        if isinstance(a.details, dict) and a.details.get("memory_found") is True
-    )
-    retrieval_total = len(retrieval_activities)
-    retrieval_hit_rate = (
-        round((retrieval_hits / retrieval_total) * 100, 1) if retrieval_total > 0 else 0.0
-    )
+    if not is_staff:
+        retrieval_query = retrieval_query.filter(
+            AgentActivity.ticket_id.in_(
+                db.query(Ticket.id).filter(Ticket.created_by == current_user.id).statement
+            )
+        )
+    retrieval_activities = retrieval_query.yield_per(200)
+    retrieval_hits = retrieval_total = 0
     retrieval_sources = {
         "meko_hits": 0,
         "postgres_fallback_hits": 0,
@@ -1939,27 +2213,31 @@ def get_dashboard_stats(
         "first_time_tickets": 0,
         "repeat_tickets": 0,
     }
-    for activity in retrieval_activities:
-        details = activity.details if isinstance(activity.details, dict) else {}
+    for (details,) in retrieval_activities:
+        details = details if isinstance(details, dict) else {}
+        retrieval_total += 1
+        retrieval_hits += int(details.get("memory_found") is True)
         source = details.get("memory_source")
+        meko_status = details.get("meko_status")
+        knowledge_base_hits = details.get("knowledge_base_hits")
         retrieval_sources["meko_hits"] += int(source in {"meko_memory", "meko_shared_knowledge"})
         retrieval_sources["postgres_fallback_hits"] += int(source == "postgres_fallback")
-        retrieval_sources["meko_searches"] += int(details.get("meko_status") in {"available", "unavailable"})
-        retrieval_sources["knowledge_base_hits"] += int(details.get("knowledge_base_hits") or 0)
+        if is_staff:
+            retrieval_sources["meko_searches"] += int(meko_status in {"available", "unavailable"})
+            retrieval_sources["knowledge_base_hits"] += int(knowledge_base_hits or 0)
         repeated = source in {"meko_memory", "meko_shared_knowledge", "postgres_fallback"}
         retrieval_sources["repeat_tickets"] += int(repeated)
         retrieval_sources["first_time_tickets"] += int(not repeated)
+    retrieval_hit_rate = round(retrieval_hits / retrieval_total * 100, 1) if retrieval_total else 0.0
 
     recent_tickets_rows = (
         ticket_query.order_by(Ticket.id.desc()).limit(5).all()
     )
     activity_query = db.query(AgentActivity)
-    if current_user.role not in TICKET_STAFF_ROLES:
-        user_ticket_ids = [t.id for t in all_tickets]
-        if user_ticket_ids:
-            activity_query = activity_query.filter(AgentActivity.ticket_id.in_(user_ticket_ids))
-        else:
-            activity_query = activity_query.filter(AgentActivity.id == -1)
+    if not is_staff:
+        activity_query = activity_query.filter(AgentActivity.ticket_id.in_(
+            db.query(Ticket.id).filter(Ticket.created_by == current_user.id).statement
+        ))
 
     recent_activities = activity_query.order_by(AgentActivity.id.desc()).limit(8).all()
 
@@ -1973,7 +2251,7 @@ def get_dashboard_stats(
         "memories": {
             "total": total_memories,
             "verified": verified_memories,
-            "unverified": total_memories - verified_memories,
+            "unverified": (total_memories - verified_memories) if is_staff else 0,
             "with_embeddings": with_embeddings,
             "total_reuses": int(total_reuses),
         },
@@ -1988,8 +2266,8 @@ def get_dashboard_stats(
             "statuses": status_dist,
             "priorities": priority_dist,
         },
-        "recent_tickets": [_serialize_ticket(t) for t in recent_tickets_rows],
-        "recent_activities": [_serialize_activity(a) for a in recent_activities],
+        "recent_tickets": [_serialize_ticket(t, include_internal=is_staff) for t in recent_tickets_rows],
+        "recent_activities": [_serialize_activity(a, include_internal=is_staff) for a in recent_activities],
     }
 
 
@@ -2003,8 +2281,9 @@ def get_all_activities(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    is_staff = _is_staff_user(current_user)
     query = db.query(AgentActivity)
-    if current_user.role not in TICKET_STAFF_ROLES:
+    if not is_staff:
         user_ticket_ids = [
             row[0]
             for row in db.query(Ticket.id).filter(Ticket.created_by == current_user.id).all()
@@ -2021,4 +2300,4 @@ def get_all_activities(
         query = query.filter(AgentActivity.ticket_id == ticket_id)
 
     rows = query.order_by(AgentActivity.id.desc()).offset(offset).limit(limit).all()
-    return [_serialize_activity(row) for row in rows]
+    return [_serialize_activity(row, include_internal=is_staff) for row in rows]

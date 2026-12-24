@@ -9,6 +9,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 os.environ.setdefault("MEMORA_SKIP_MODEL_WARMUP", "1")
+os.environ.setdefault("MEMORA_OLLAMA_ANALYSIS_ENABLED", "false")
 os.environ.setdefault("MEMORA_JWT_SECRET", "test-only-jwt-secret-key-at-least-32-bytes")
 
 import pytest

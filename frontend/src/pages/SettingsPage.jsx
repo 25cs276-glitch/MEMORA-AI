@@ -6,6 +6,7 @@ export default function SettingsPage({ currentUser, onLogout }) {
   const [config, setConfig] = useState(null);
   const [users, setUsers] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [userMessage, setUserMessage] = useState("");
 
@@ -21,6 +22,8 @@ export default function SettingsPage({ currentUser, onLogout }) {
   const isStaff = isStaffRole(currentUser?.role);
 
   const loadAdminData = useCallback(async () => {
+    if (!isStaff) return;
+    setLoading(true);
     setError("");
     try {
       if (isStaff) {
@@ -37,12 +40,16 @@ export default function SettingsPage({ currentUser, onLogout }) {
       }
     } catch (err) {
       setError(err.message || "Failed to load administration settings.");
+    } finally {
+      setLoading(false);
     }
   }, [isAdmin, isStaff]);
 
   useEffect(() => {
     let active = true;
     (async () => {
+      if (!isStaff) return;
+      if (active) setLoading(true);
       try {
         if (isStaff) {
           const cfg = await api.getSystemConfig();
@@ -60,6 +67,8 @@ export default function SettingsPage({ currentUser, onLogout }) {
         }
       } catch (err) {
         if (active) setError(err.message || "Failed to load administration settings.");
+      } finally {
+        if (active) setLoading(false);
       }
     })();
     return () => {
@@ -121,12 +130,29 @@ export default function SettingsPage({ currentUser, onLogout }) {
             security audit records.
           </p>
         </div>
-        <button type="button" className="danger-button" onClick={onLogout}>
-          Sign Out
-        </button>
+        <div className="row-actions">
+          {isStaff && (
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={loadAdminData}
+              disabled={loading}
+            >
+              {loading ? "Refreshing..." : "↻ Refresh"}
+            </button>
+          )}
+          <button type="button" className="danger-button" onClick={onLogout}>
+            Sign Out
+          </button>
+        </div>
       </header>
 
       {error && <div className="alert alert-error">{error}</div>}
+      {loading && !config && isStaff && (
+        <div className="content-card">
+          <div className="empty-state">Loading administration settings...</div>
+        </div>
+      )}
 
       <section className="content-card">
         <div className="section-heading">
@@ -174,11 +200,22 @@ export default function SettingsPage({ currentUser, onLogout }) {
           <div className="result-meta">
             <div>
               <span>Embedding Model</span>
-              <strong>{config.embedding_model}</strong>
+              <strong>
+                {config.embeddings_enabled === false
+                  ? "Disabled (Lexical Fallback)"
+                  : config.embedding_model || "Not configured"}
+              </strong>
             </div>
             <div>
               <span>Generation Model</span>
-              <strong>{config.generation_model}</strong>
+              <strong>
+                {config.generation_model}{" "}
+                {config.ollama?.reachable
+                  ? config.ollama?.model_available
+                    ? "(Ready)"
+                    : "(Model Missing)"
+                  : ""}
+              </strong>
             </div>
             <div>
               <span>Retrieval Threshold</span>
