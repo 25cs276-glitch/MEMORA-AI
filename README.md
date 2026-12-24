@@ -187,6 +187,7 @@ Offline dataset validation (`dataset/it_helpdesk_eval.json` — 36 synthetic tic
 ## Additional Documentation
 
 - [Technical & Hackathon Documentation](docs/PROJECT_DOCUMENTATION.md)
+- [Hackathon Submission Checklist & Demo Guide](docs/SUBMISSION_CHECKLIST.md)
 - [Ollama Private Funnel Setup](docs/OLLAMA_TUNNEL.md)
 - [Production Release Readiness](docs/RELEASE_READINESS.md)
 - [Meko Integration Notes](docs/MEKO_INTEGRATION.md)

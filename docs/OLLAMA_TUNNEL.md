@@ -1,22 +1,25 @@
 # Laptop Ollama through Tailscale Funnel (controlled test; non-commercial plan)
 
-## Laptop
-1. `ollama list` must show `qwen2.5:3b`. Keep Ollama on its default 127.0.0.1; do not set `OLLAMA_HOST=0.0.0.0`.
-2. Generate a token: `python -c "import secrets; print(secrets.token_urlsafe(48))"`
-3. Start the proxy from the repository root.
-   PowerShell: `$env:OLLAMA_AUTH_TOKEN="<token>"; python scripts/ollama_proxy.py`
-   macOS/Linux: `OLLAMA_AUTH_TOKEN=<token> python3 scripts/ollama_proxy.py`
-4. Install Tailscale, sign in, then in a second terminal: `tailscale funnel 8787`
-   Approve the Funnel prompt if shown. Funnel port 8787 only, never 11434.
-5. Stop with Ctrl+C in both terminals. Keep the laptop awake during the test.
+## Minimum Startup Commands After Computer Restart (PowerShell)
+1. Ensure Ollama is running on `127.0.0.1:11434` with `qwen2.5:3b` (`ollama list`; start `ollama serve` if not running). Do not set `OLLAMA_HOST=0.0.0.0`.
+2. Start the authenticated local proxy (automatically reads `OLLAMA_AUTH_TOKEN` from environment or `backend/.env.ollama`):
+   ```powershell
+   .\backend\venv\Scripts\python.exe .\scripts\ollama_proxy.py
+   ```
+3. Expose only proxy port `8787` via Tailscale Funnel (never port `11434`):
+   ```powershell
+   tailscale funnel --bg 8787
+   tailscale funnel status
+   ```
+   Verify `https://<machine>.ts.net/api/tags` returns `401` without auth and `200` with `Authorization: Bearer <token>`.
 
 ## Render (use a test service or a preview, with a test Neon branch)
     MEMORA_OLLAMA_ENABLED=true
     OLLAMA_URL=https://<name from funnel output>/api/generate
     OLLAMA_MODEL=qwen2.5:3b
-    OLLAMA_TIMEOUT=75
+    OLLAMA_TIMEOUT=90
     OLLAMA_AUTH_TOKEN=<same token>
-    MEMORA_EMBEDDINGS_ENABLED=true
+    MEMORA_EMBEDDINGS_ENABLED=false  # or true if FastEmbed ONNX model is pre-cached within RAM limits
 
 Render build command (from `backend/`): `pip install -r requirements-render.txt && python download_model.py`
 Run one Uvicorn worker. After deploy, `/api/status` should show `"embeddings_ready": true`.
