@@ -297,28 +297,38 @@ class OpenRouterClient:
 
         safe_system = redact_sensitive_text(system_prompt) or system_prompt
         safe_prompt = redact_sensitive_text(prompt) or prompt
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "messages": [
-                {"role": "system", "content": safe_system},
-                {"role": "user", "content": safe_prompt},
-            ],
-            "temperature": temperature,
-            "max_tokens": num_predict,
-        }
-        if response_format == "json":
-            payload["response_format"] = {"type": "json_object"}
+        effective_max_tokens = max(int(num_predict), 1400)
+        merge_system_as_user = False
 
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def build_body(merge_system: bool) -> bytes:
+            messages = (
+                [{"role": "user", "content": f"{safe_system.strip()}\n\n{safe_prompt}"}]
+                if merge_system
+                else [
+                    {"role": "system", "content": safe_system},
+                    {"role": "user", "content": safe_prompt},
+                ]
+            )
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": effective_max_tokens,
+            }
+            if response_format == "json":
+                payload["response_format"] = {"type": "json_object"}
+            return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
         last_exc: Exception | None = None
+        start_time = time.monotonic()
 
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(self.max_retries + 2):
             remaining = deadline - time.monotonic()
             if remaining <= 0.2:
                 raise TimeoutError(f"OpenRouter request timed out after {effective_timeout:.0f}s.")
             request = urllib.request.Request(
                 self.api_url,
-                data=body_bytes,
+                data=build_body(merge_system_as_user),
                 headers=headers,
                 method="POST",
             )
@@ -327,10 +337,27 @@ class OpenRouterClient:
                     raw_body = response.read(524_288).decode("utf-8")
                 break
             except (TimeoutError, socket.timeout) as exc:
+                logger.warning("OpenRouter timeout (model=%s, timeout=%.1fs)", model_id, effective_timeout)
                 raise TimeoutError(
                     f"OpenRouter request timed out after {effective_timeout:.0f}s."
                 ) from exc
             except urllib.error.HTTPError as exc:
+                err_detail = ""
+                try:
+                    raw_err = exc.read(512).decode("utf-8", "ignore")
+                    parsed_err = json.loads(raw_err)
+                    err_obj = parsed_err.get("error") if isinstance(parsed_err, dict) else None
+                    if isinstance(err_obj, dict) and err_obj.get("message"):
+                        err_detail = str(err_obj["message"])[:180]
+                except Exception:
+                    err_detail = ""
+                err_detail = (redact_sensitive_text(err_detail) or "").replace("\n", " ")
+                logger.warning(
+                    "OpenRouter HTTP %s (model=%s): %s",
+                    exc.code,
+                    model_id,
+                    err_detail or "no error detail",
+                )
                 if exc.code in {401, 403}:
                     raise ConnectionError("OpenRouter authentication failed.") from None
                 if exc.code == 402:
@@ -339,6 +366,14 @@ class OpenRouterClient:
                     ) from None
                 if exc.code == 404:
                     raise ConnectionError(f"OpenRouter model {model_id} is unavailable (HTTP 404).") from None
+                if (
+                    exc.code == 400
+                    and not merge_system_as_user
+                    and any(k in err_detail.lower() for k in ("developer instruction", "system"))
+                    and (deadline - time.monotonic()) > 1.5
+                ):
+                    merge_system_as_user = True
+                    continue
                 if exc.code in {429, 502, 503, 504} and attempt < self.max_retries:
                     last_exc = exc
                     sleep_for = min(0.6 * (attempt + 1), max(0.0, deadline - time.monotonic() - 0.5))
@@ -350,6 +385,7 @@ class OpenRouterClient:
                 raise ConnectionError(f"OpenRouter service returned HTTP {exc.code}.") from None
             except urllib.error.URLError as exc:
                 last_exc = exc
+                logger.warning("OpenRouter network error (model=%s): %s", model_id, type(exc).__name__)
                 if attempt < self.max_retries and (deadline - time.monotonic()) > 1.5:
                     time.sleep(0.3)
                     continue
@@ -360,11 +396,14 @@ class OpenRouterClient:
         try:
             result = json.loads(raw_body)
         except json.JSONDecodeError as exc:
+            logger.warning("OpenRouter invalid JSON (model=%s)", model_id)
             raise ValueError("OpenRouter returned invalid JSON.") from exc
 
         if isinstance(result, dict) and result.get("error"):
             err = result.get("error")
             code = err.get("code") if isinstance(err, dict) else None
+            msg = str(err.get("message") or "")[:180] if isinstance(err, dict) else ""
+            logger.warning("OpenRouter payload error (model=%s, code=%s): %s", model_id, code, msg)
             if code in {401, 403}:
                 raise ConnectionError("OpenRouter authentication failed.")
             if code == 402:
@@ -375,7 +414,13 @@ class OpenRouterClient:
 
         text = _extract_message_content(result)
         if not text:
+            logger.warning("OpenRouter empty response content (model=%s)", model_id)
             raise ValueError("OpenRouter returned an empty response.")
+        logger.info(
+            "OpenRouter generation succeeded (model=%s, elapsed_ms=%.0f)",
+            model_id,
+            (time.monotonic() - start_time) * 1000,
+        )
         return text
 
     def generate(
@@ -428,13 +473,13 @@ class OpenRouterClient:
                     effective_timeout=effective_timeout,
                     opener=opener,
                 )
-            except (ConnectionError, TimeoutError, RuntimeError) as primary_exc:
-                # Never retry auth (401/403) or billing (402) failures, and only fall back to the
-                # explicit $0 OpenRouter free router if enabled and enough budget remains.
+            except (ConnectionError, TimeoutError, RuntimeError, ValueError) as primary_exc:
+                # Never retry auth (401/403), billing (402), or paid-model policy errors.
                 msg = str(primary_exc).lower()
                 if (
                     not self.fallback_to_free_router
                     or self.model == OPENROUTER_FREE_ROUTER
+                    or "paid ai models" in msg
                     or "authentication" in msg
                     or "quota" in msg
                     or "balance" in msg

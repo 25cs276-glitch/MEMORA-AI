@@ -289,3 +289,52 @@ def test_orchestrator_openrouter_redacts_pii_generates_and_requires_review(db_se
     assert reused["memory_found"] is True
     assert reused["solution_source"] == "Collective Memory"
     assert reused["verification"]["verified"] is True
+
+
+def test_openrouter_developer_instruction_retry_and_empty_content_fallback(monkeypatch):
+    monkeypatch.setenv("MEMORA_CLOUD_AI_ENABLED", "true")
+    monkeypatch.setenv("MEMORA_ALLOW_PAID_AI", "false")
+    seen = []
+
+    def dev_instruction_then_ok(req, _timeout):
+        payload = json.loads(req.data.decode("utf-8"))
+        seen.append(payload)
+        if len(seen) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs=None,
+                fp=io.BytesIO(b'{"error":{"message":"Developer instruction is not enabled"}}'),
+            )
+        return _DummyResp({"choices": [{"message": {"content": "1. Merged prompt succeeded."}}]})
+
+    client = OpenRouterClient(
+        api_key="or-test",
+        model="google/gemma-4-26b-a4b-it:free",
+        fallback_to_free_router=False,
+    )
+    reply = client.generate(system_prompt="SYS", prompt="USR", open_fn=dev_instruction_then_ok)
+    assert reply == "1. Merged prompt succeeded."
+    assert len(seen) == 2
+    assert len(seen[1]["messages"]) == 1
+    assert seen[1]["messages"][0]["role"] == "user"
+    assert seen[0]["max_tokens"] >= 1400
+
+    # Empty response on primary free model falls back cleanly to $0 openrouter/free
+    calls = []
+
+    def empty_then_router(req, _timeout):
+        payload = json.loads(req.data.decode("utf-8"))
+        calls.append(payload["model"])
+        if payload["model"] != "openrouter/free":
+            return _DummyResp({"choices": [{"message": {"content": ""}}]})
+        return _DummyResp({"choices": [{"message": {"content": "1. Free router step.\n2. Escalate."}}]})
+
+    client2 = OpenRouterClient(
+        api_key="or-test",
+        model="google/gemma-4-26b-a4b-it:free",
+        fallback_to_free_router=True,
+    )
+    assert "Free router step" in client2.generate(system_prompt="S", prompt="P", open_fn=empty_then_router)
+    assert calls == ["google/gemma-4-26b-a4b-it:free", "openrouter/free"]
