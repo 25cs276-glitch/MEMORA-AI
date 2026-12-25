@@ -16,6 +16,13 @@ logger = logging.getLogger(__name__)
 class MemoryRetrievalAgent:
     """Retrieves the strongest relevant verified collective memory using cosine similarity."""
 
+    _GENERIC_LEXICAL_TERMS = frozenset({
+        "issue", "problem", "error", "laptop", "computer", "device",
+        "system", "machine", "windows", "working", "work", "failed",
+        "failing", "fails", "cannot", "unable", "after", "when",
+        "during", "using", "ticket", "support", "help", "fix", "check",
+    })
+
     def __init__(
         self,
         generate_embedding,
@@ -281,12 +288,18 @@ class MemoryRetrievalAgent:
 
             problem_terms = self._search_terms(f'{memory.title} {memory.problem_pattern}')
             solution_terms = self._search_terms(memory.solution)
-            problem_overlap = len(set(terms) & problem_terms)
+            shared_problem = set(terms) & problem_terms
+            problem_overlap = len(shared_problem)
             solution_overlap = len(set(terms) & solution_terms)
-            # Category alone cannot establish relevance. Require multiple problem terms,
-            # or a problem term corroborated by the solution.
-            if problem_overlap < 2 and not (problem_overlap >= 1 and solution_overlap >= 1):
-                continue
+            if strict_technical:
+                domain_overlap = len(shared_problem - self._GENERIC_LEXICAL_TERMS)
+                if problem_overlap < 2 or domain_overlap < 2:
+                    continue
+            else:
+                # Category alone cannot establish relevance. Require multiple problem terms,
+                # or a problem term corroborated by the solution.
+                if problem_overlap < 2 and not (problem_overlap >= 1 and solution_overlap >= 1):
+                    continue
             lexical_rank = float(rank_value) if rank_value else float(problem_overlap + 0.25 * solution_overlap)
             candidates.append((lexical_rank, problem_overlap, memory))
 

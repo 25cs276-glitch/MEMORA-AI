@@ -252,3 +252,21 @@ def test_embedding_retrieval_preserved_when_embeddings_enabled(db_session):
     assert result['memory_found'] is True
     assert result['memory'].id == mem.id
     assert result['similarity_score'] >= 0.75
+
+
+def test_lexical_retrieval_ignores_single_generic_device_overlap(db_session):
+    add_memory(
+        db_session,
+        title='Office Printer Not Responding',
+        problem_pattern='Windows laptop cannot print to office printer',
+        category='Hardware Issue',
+        solution='1. Verify printer power and USB connection on the laptop.\n2. Escalate to IT.',
+    )
+    result = agent().retrieve_memory(
+        'External monitor randomly disconnects after waking Windows laptop. '
+        'The external monitor disconnects intermittently after waking from sleep.',
+        db_session,
+        'Hardware Issue',
+    )
+    assert result['memory_found'] is False
+    assert result['memory'] is None
