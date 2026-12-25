@@ -4,13 +4,15 @@ import re
 import time
 
 from agents.ollama_client import OllamaClient
+from privacy import redact_sensitive_text
 
 
 class SolutionAgent:
-    """Reuses verified collective memory or generates validated solutions via Ollama."""
+    """Reuses verified collective memory or generates validated solutions via Cloud AI or Ollama."""
 
     SOURCE_MEMORY = "Collective Memory"
     SOURCE_OLLAMA = "Ollama"
+    SOURCE_OPENROUTER = "OpenRouter"
     SOURCE_HUMAN = "Human Investigation"
 
     DANGEROUS_PATTERNS = [
@@ -72,9 +74,18 @@ class SolutionAgent:
             model=model,
             timeout=timeout,
         )
-        self.ollama_url = self.client.ollama_url
-        self.model = self.client.model
-        self.timeout = self.client.timeout
+
+    @property
+    def ollama_url(self):
+        return getattr(self.client, "ollama_url", None)
+
+    @property
+    def model(self):
+        return self.client.model
+
+    @property
+    def timeout(self):
+        return self.client.timeout
 
     def extract_attempted_actions(self, description: str):
         text = (description or "").lower()
@@ -88,6 +99,8 @@ class SolutionAgent:
         return self.client.auth_headers()
 
     def open_url(self, request, timeout):
+        if hasattr(self.client, "open_url"):
+            return self.client.open_url(request, timeout)
         return OllamaClient.open_url(request, timeout)
 
     def call_ollama(self, system_prompt: str, prompt: str, timeout: float | None = None) -> str:
@@ -225,14 +238,19 @@ When and how to escalate to human IT support.
 Return only the user-facing solution with no internal notes.
 """
 
+            safe_title = redact_sensitive_text(title) or title
+            safe_description = redact_sensitive_text(description) or description
+            safe_context = [
+                (redact_sensitive_text(str(item)) or str(item))[:1500]
+                for item in (knowledge_context or [])[:3]
+            ]
+
             ticket_data = {
-                "title": str(title)[:300],
-                "description": str(description)[:3000],
+                "title": str(safe_title)[:300],
+                "description": str(safe_description)[:3000],
                 "category": str(category)[:100],
                 "previously_attempted_actions": attempted_actions,
-                "retrieved_knowledge_base_context": [
-                    str(item)[:1500] for item in (knowledge_context or [])[:3]
-                ],
+                "retrieved_knowledge_base_context": safe_context,
             }
 
             prompt = (
@@ -241,13 +259,24 @@ Return only the user-facing solution with no internal notes.
                 + "\nGenerate a relevant solution following the required format."
             )
 
-            ticket_context = f"{title} {description}"
+            provider_name = (
+                "ollama"
+                if "call_ollama" in self.__dict__
+                else getattr(self.client, "provider_name", "ollama")
+            )
+            source_label = (
+                self.SOURCE_OPENROUTER if provider_name == "openrouter" else self.SOURCE_OLLAMA
+            )
+            method_base = "openrouter" if provider_name == "openrouter" else "ollama"
+            active_model = self.model
+
+            ticket_context = f"{safe_title} {safe_description}"
             deadline = time.monotonic() + self.timeout
             solution = self.clean_solution(self.call_ollama(system_prompt, prompt))
             validation = self.validate_solution(
                 solution, category, attempted_actions, ticket_context=ticket_context
             )
-            generation_method = "ollama"
+            generation_method = method_base
 
             if not validation["valid"]:
                 correction_prompt = (
@@ -276,7 +305,7 @@ Return only the user-facing solution with no internal notes.
                 if corrected_validation["valid"]:
                     solution = corrected_solution
                     validation = corrected_validation
-                    generation_method = "ollama_corrected"
+                    generation_method = f"{method_base}_corrected"
                 else:
                     return {
                         "solution": (
@@ -284,7 +313,7 @@ Return only the user-facing solution with no internal notes.
                             "A human support professional must investigate this ticket."
                         ),
                         "source": self.SOURCE_HUMAN,
-                        "model": self.model,
+                        "model": active_model,
                         "memory_used": False,
                         "requires_investigation": True,
                         "generated": False,
@@ -295,8 +324,8 @@ Return only the user-facing solution with no internal notes.
 
             return {
                 "solution": solution,
-                "source": self.SOURCE_OLLAMA,
-                "model": self.model,
+                "source": source_label,
+                "model": active_model,
                 "memory_used": False,
                 "requires_investigation": True,
                 "generated": True,

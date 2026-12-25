@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from integrations.meko_client import MekoMCPClient, MekoUnavailable, extract_search_hits
+from privacy import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,8 @@ class MEMORAOrchestrator:
                 timings[name] = round((time.perf_counter() - start) * 1000, 2)
                 logger.info('Memory retrieval %s took %.2f ms', name, timings[name])
 
-        search_text = meko_query or ticket_text
+        raw_search_text = meko_query or ticket_text
+        search_text = redact_sensitive_text(raw_search_text) or raw_search_text
         conversation_id = str(uuid4())
         if self.meko_client.settings.configured:
             try:

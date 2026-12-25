@@ -178,7 +178,7 @@ export default function SubmitTicketPage({
 
           <div className="form-actions">
             <span className="form-hint">
-              Ollama generation may take several seconds when no verified memory matches.
+              AI solution generation may take several seconds when no verified memory matches.
             </span>
             <button
               className="primary-button"

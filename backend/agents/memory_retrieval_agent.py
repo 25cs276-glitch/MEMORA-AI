@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from duplicate_memory import compatible_solution
 from models import CollectiveMemory
+from privacy import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +219,8 @@ class MemoryRetrievalAgent:
 
         The rank is lexical evidence and must never be used as cosine similarity.
         """
-        terms = sorted(self._search_terms(ticket_text))[:48]
+        sanitized_ticket_text = redact_sensitive_text(ticket_text) or ticket_text
+        terms = sorted(self._search_terms(sanitized_ticket_text))[:48]
         empty = {
             'memory': None, 'similarity_score': None, 'memory_found': False,
             'reason': 'No sufficiently relevant verified collective memory found.',
@@ -261,8 +263,8 @@ class MemoryRetrievalAgent:
             rows = [(memory, 0.0) for memory in query.filter(or_(*matches))
                     .order_by(CollectiveMemory.id).limit(100).all()]
 
-        exact_query = self._normalize_exact(ticket_text)
-        query_signals = self._extract_technical_signals(ticket_text)
+        exact_query = self._normalize_exact(sanitized_ticket_text)
+        query_signals = self._extract_technical_signals(sanitized_ticket_text)
         exact_matches = []
         candidates = []
 

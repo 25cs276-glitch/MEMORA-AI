@@ -3,6 +3,7 @@ import os
 import re
 
 from agents.ollama_client import OllamaClient, is_ollama_enabled
+from privacy import redact_sensitive_text
 
 
 class TicketAnalysisAgent:
@@ -300,12 +301,23 @@ class TicketAnalysisAgent:
 
         return "Medium", "Standard operational priority assigned (no critical or low-urgency overrides)."
 
+    def _provider_enabled(self) -> bool:
+        if self.ollama_client is not None and hasattr(self.ollama_client, "is_enabled"):
+            return bool(self.ollama_client.is_enabled())
+        return is_ollama_enabled()
+
     def _should_use_ollama(self) -> bool:
         if self.use_ollama is not None:
-            return bool(self.use_ollama) and is_ollama_enabled()
-        return is_ollama_enabled() and (
-            os.getenv("MEMORA_OLLAMA_ANALYSIS_ENABLED", "true").strip().lower()
-            in {"1", "true", "yes", "on"}
+            return bool(self.use_ollama) and self._provider_enabled()
+        provider_name = getattr(self.ollama_client, "provider_name", "ollama")
+        raw = os.getenv("MEMORA_AI_ANALYSIS_ENABLED")
+        if raw is None or not raw.strip():
+            if provider_name == "openrouter":
+                # Keep OpenRouter free-tier quota focused on solution generation by default.
+                return False
+            raw = os.getenv("MEMORA_OLLAMA_ANALYSIS_ENABLED", "true")
+        return self._provider_enabled() and (
+            raw.strip().lower() in {"1", "true", "yes", "on"}
         )
 
     @classmethod
@@ -373,10 +385,12 @@ class TicketAnalysisAgent:
             '{"category": string, "priority": string, "entities": [string], '
             '"symptoms": [string], "reason": string}.'
         )
+        safe_title = redact_sensitive_text(title or "") or ""
+        safe_description = redact_sensitive_text(description or "") or ""
         prompt = json.dumps(
             {
-                "title": str(title or "")[:300],
-                "description": str(description or "")[:2000],
+                "title": str(safe_title)[:300],
+                "description": str(safe_description)[:2000],
                 "provided_category": str(provided_category or "")[:100],
             },
             ensure_ascii=False,
@@ -552,8 +566,12 @@ class TicketAnalysisAgent:
                 provided_category=provided_category,
             )
             if llm_result is not None:
+                provider_name = getattr(self.ollama_client, "provider_name", "ollama")
                 result["ollama_used"] = True
-                result["analysis_method"] = "ollama_assisted"
+                result["ai_provider"] = provider_name
+                result["analysis_method"] = (
+                    "cloud_ai_assisted" if provider_name == "openrouter" else "ollama_assisted"
+                )
                 result["ollama_category"] = llm_result["category"]
                 result["ollama_priority"] = llm_result["priority"]
                 # Refine category via Ollama when user chose a generic category or rules had no strong signal

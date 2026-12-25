@@ -101,6 +101,8 @@ class VerificationAgent:
         elif solution_result.get("generation_method") in (
             "ollama",
             "ollama_corrected",
+            "openrouter",
+            "openrouter_corrected",
             "fallback",
             "validation_failed",
             "error_fallback",

@@ -34,8 +34,9 @@ from privacy import (
     redact_sensitive_text,
 )
 
+from agents.cloud_ai_client import AIClientRouter
 from agents.memory_retrieval_agent import MemoryRetrievalAgent
-from agents.ollama_client import OllamaClient
+from agents.ollama_client import OllamaClient, is_ollama_enabled
 from agents.orchestrator import MEMORAOrchestrator
 from agents.solution_agent import SolutionAgent
 from agents.ticket_analysis_agent import TicketAnalysisAgent
@@ -160,8 +161,9 @@ memory_agent = MemoryRetrievalAgent(
     threshold=0.75,
 )
 ollama_client = OllamaClient()
-ticket_analysis_agent = TicketAnalysisAgent(ollama_client=ollama_client)
-solution_agent = SolutionAgent(ollama_client=ollama_client)
+ai_client = AIClientRouter(ollama_client=ollama_client)
+ticket_analysis_agent = TicketAnalysisAgent(ollama_client=ai_client)
+solution_agent = SolutionAgent(ollama_client=ai_client)
 verification_agent = VerificationAgent()
 meko_settings = MekoSettings.from_env()
 meko_client = MekoMCPClient(meko_settings)
@@ -587,7 +589,22 @@ def _serialize_activity(activity: AgentActivity, *, include_internal: bool = Tru
 
 
 def _check_ollama_status(*, include_admin_details: bool = False) -> dict:
-    status_info = solution_agent.client.check_status(timeout=3.0)
+    if not is_ollama_enabled():
+        info = {
+            "enabled": False,
+            "reachable": False,
+            "model": ollama_client.model,
+            "model_available": False,
+            "available_models": [],
+            "auth_configured": bool(os.getenv("OLLAMA_AUTH_TOKEN", "").strip()),
+        }
+        return info if include_admin_details else {
+            "enabled": False,
+            "reachable": False,
+            "model": ollama_client.model,
+            "model_available": False,
+        }
+    status_info = ollama_client.check_status(timeout=3.0)
     if include_admin_details:
         return status_info
     return {
@@ -595,6 +612,22 @@ def _check_ollama_status(*, include_admin_details: bool = False) -> dict:
         "reachable": status_info["reachable"],
         "model": status_info["model"],
         "model_available": status_info["model_available"],
+    }
+
+
+def _check_ai_provider_status(*, include_admin_details: bool = False) -> dict:
+    info = ai_client.check_status(timeout=3.5)
+    if include_admin_details:
+        return info
+    return {
+        "provider": info.get("provider", "none"),
+        "mode": info.get("mode", "disabled"),
+        "enabled": bool(info.get("enabled")),
+        "reachable": bool(info.get("reachable")),
+        "model": info.get("model"),
+        "model_available": bool(info.get("model_available")),
+        "free_only": bool(info.get("free_only", True)),
+        "free_verified": bool(info.get("free_verified", False)),
     }
 
 
@@ -620,6 +653,7 @@ def api_status():
         "embeddings_enabled": EMBEDDINGS_ENABLED,
         "embeddings_ready": _embedding_model is not None,
         "generation_model": solution_agent.model,
+        "ai_provider": _check_ai_provider_status(),
         "ollama": _check_ollama_status(),
         "memory_provider": {
             "primary": "Meko",
@@ -900,6 +934,7 @@ def get_system_config(
         "embeddings_ready": _embedding_model is not None,
         "generation_model": solution_agent.model,
         "ollama_timeout_seconds": solution_agent.timeout,
+        "ai_provider": _check_ai_provider_status(include_admin_details=True),
         "ollama": _check_ollama_status(include_admin_details=True),
         "retrieval_threshold": memory_agent.threshold,
         "verification_threshold": 0.78,
@@ -1525,7 +1560,8 @@ def search_memories(
 
         if meko_settings.configured:
             try:
-                mcp_result = meko_client.context_search(query, limit=limit)
+                meko_query = redact_sensitive_text(query) or query
+                mcp_result = meko_client.context_search(meko_query, limit=limit)
                 meko_hits = extract_search_hits(mcp_result, "memory")
                 def to_meko_results(hits):
                     mapped = []
@@ -1584,7 +1620,7 @@ def search_memories(
                 primary_results = to_meko_results(meko_hits)
                 if not primary_results:
                     direct_hits = extract_search_hits(
-                        meko_client.memory_search(query, limit=limit), "memory"
+                        meko_client.memory_search(meko_query, limit=limit), "memory"
                     )
                     primary_results = to_meko_results(direct_hits)
                 if primary_results:

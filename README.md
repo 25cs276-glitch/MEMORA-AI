@@ -16,15 +16,16 @@ React + Vite Frontend (7 Pages, Vercel)
         │ JWT-authenticated HTTPS REST API
         ▼
 FastAPI + SQLAlchemy (Render / Local Uvicorn) ── MEMORAOrchestrator
-        │                                             ├─ 1. Ticket Analysis Agent (Rules + optional Ollama JSON)
+        │                                             ├─ 1. Ticket Analysis Agent (Rules + optional Cloud/Ollama JSON)
         │                                             ├─ 2. Memory Retrieval Agent (Meko -> FastEmbed -> PG Lexical)
-        │                                             ├─ 3. Solution Agent (Verified Memory -> Ollama -> Human Fallback)
+        │                                             ├─ 3. Solution Agent (Verified Memory -> OpenRouter Free -> Ollama -> Human)
         │                                             └─ 4. Verification Agent (Strict Provenance & Threshold Gate)
+        ├─ OpenRouter Free Models (cloud): google/gemma-4-26b-a4b-it:free + openrouter/free (MEMORA_ALLOW_PAID_AI=false)
         ├─ Meko Cloud MCP (optional): context_search, memory_search, knowledgebase_search, outbox delivery
         ├─ PostgreSQL / Neon: users, tickets, solutions, collective_memories, memory_audits,
         │                     agent_activities, security_audit_logs, meko_memory_outbox
         ├─ FastEmbed (ONNX): sentence-transformers/all-MiniLM-L6-v2 (384-d, cached in backend/.model_cache)
-        └─ Ollama (local or private HTTPS proxy): qwen2.5:3b with bounded concurrency & queue
+        └─ Ollama (optional local dev): qwen2.5:3b with bounded concurrency & queue
 ```
 
 ## Features
@@ -34,7 +35,8 @@ FastAPI + SQLAlchemy (Render / Local Uvicorn) ── MEMORAOrchestrator
   1. **Meko Cloud MCP** (when configured and reachable) for explicitly MEMORA-approved memories.
   2. **FastEmbed ONNX Embeddings** (`sentence-transformers/all-MiniLM-L6-v2`, 384-d cosine similarity, threshold `0.75`, verification gate `0.78`) without PyTorch.
   3. **Database-Backed Lexical & Exact-Match Fallback** (PostgreSQL `tsvector` + `ts_rank_cd` when embeddings are disabled or unavailable): reuses exact repeated verified tickets, preserves technical numbers/error codes/commands/flags/negations, blocks silent reuse on conflicting exact solutions, and never labels lexical rank as cosine similarity.
-- **Resilient Ollama Integration (`qwen2.5:3b`):** Bounded concurrency semaphore, request queue limits, deadline-aware retries, JSON schema validation for ticket analysis, safety validation for generated solutions, graceful fallback to `Human Investigation`, and `scripts/ollama_proxy.py` for authenticated private tunnel connectivity.
+- **Zero-Cost Cloud AI Generation (OpenRouter Free Tier):** Configured via `MEMORA_AI_PROVIDER=openrouter`, `MEMORA_CLOUD_AI_ENABLED=true`, `MEMORA_ALLOW_PAID_AI=false`, and `OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free` (with optional `$0` `openrouter/free` fallback) so production runs on Render independently of any developer laptop. Prompts strip customer PII/credentials (`backend/privacy.py`) before transmission, never fall back to paid models, and route gracefully to `Human Investigation` on free-tier quota/rate limits.
+- **Resilient Local Ollama Integration (`qwen2.5:3b`):** Optional local development/self-hosted inference with bounded concurrency, queue limits, JSON schema validation, and safety checks.
 - **Human Review & Duplicate/Conflict Safeguards:** Editable approval or mandatory-reason rejection; advisory-locked duplicate detection (`backend/duplicate_memory.py`) requiring explicit confirmation (`409` -> `confirmed_distinct_memory_ids`) when similar or conflicting solutions exist.
 - **Security & Customer Privacy Isolation:** Bcrypt password hashing, HS256 JWT authentication, 4 RBAC roles (`Administrator`, `Reviewer`, `Support Agent`, `Regular User`), strict per-customer ticket/activity isolation, redaction of internal rejection reasons/error diagnostics/unverified memories from `Regular User`, `backend/privacy.py` PII/credential redaction before storing or transmitting approved learnings to Meko, accidental-PII publication blocking on human review approval, masking originating ticket titles/descriptions in customer-facing shared memories, security response headers, and sliding-window rate limiting.
 - **Transactional Outbox & Auditability:** `MemoryAudit`, `SecurityAuditLog`, `AgentActivity`, and idempotency-keyed `MekoMemoryOutbox` with crash recovery and reconciliation.
@@ -139,7 +141,7 @@ Open `http://127.0.0.1:5173`. When the `users` table is empty, the UI presents i
   - Root directory: `backend`
   - Install command: `pip install -r requirements-render.txt && python download_model.py` (or set `MEMORA_EMBEDDINGS_ENABLED=false` to run in ultra-lightweight lexical cloud mode without ONNX model caching)
   - Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1`
-  - Required env vars: `MEMORA_ENV=production`, `MEMORA_JWT_SECRET` (32+ random bytes), `DATABASE_URL` (Neon Postgres URL), `CORS_ORIGINS=https://<your-vercel-domain>`, `MEMORA_EMBEDDINGS_ENABLED` (`true` if FastEmbed cached, else `false`), `MEMORA_OLLAMA_ENABLED` (`false` unless `OLLAMA_URL` points to an HTTPS private tunnel with `OLLAMA_AUTH_TOKEN`).
+  - Required env vars: `MEMORA_ENV=production`, `MEMORA_JWT_SECRET` (32+ random bytes), `DATABASE_URL` (Neon Postgres URL), `CORS_ORIGINS=https://<your-vercel-domain>`, `MEMORA_EMBEDDINGS_ENABLED` (`true` if FastEmbed cached, else `false`), `MEMORA_AI_PROVIDER=openrouter`, `MEMORA_CLOUD_AI_ENABLED=true`, `MEMORA_ALLOW_PAID_AI=false`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free`, `MEMORA_OLLAMA_ENABLED=false`.
 - **Frontend (Vercel):**
   - Root directory: `frontend`
   - Build command: `npm run build`

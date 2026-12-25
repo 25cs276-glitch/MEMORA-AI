@@ -1,8 +1,10 @@
-# MEMORA AI — Technical & Hackathon Documentation
+# MEMORA AI — Never Solve It Twice (Technical & Hackathon Documentation)
+
+**Theme:** Agentic Support · **Type:** Website application · **Team:** Thangaraj E, Thanusri A
 
 ## 1. Project Abstract
 
-**MEMORA AI (Collective Intelligence for AI Support)** is an enterprise and campus IT helpdesk platform designed to solve recurring technical issues through verified collective memory. It supports Meko Cloud as an optional primary remote provider alongside PostgreSQL/Neon operational storage, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2` ONNX) semantic embeddings, PostgreSQL full-text lexical fallback when embeddings are unavailable, and local/private Ollama (`qwen2.5:3b`) inference. Four specialized agents classify issues, retrieve approved memories, generate validated solutions when needed, verify provenance, and require human reviewer approval before new knowledge is stored.
+**MEMORA AI — Never Solve It Twice** is a collective-intelligence IT support website application designed to solve recurring technical issues through verified collective memory. It supports Meko Cloud as an optional primary remote provider alongside PostgreSQL/Neon operational storage, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2` ONNX) semantic embeddings, PostgreSQL full-text lexical fallback when embeddings are unavailable, zero-cost OpenRouter free-tier cloud AI (`google/gemma-4-26b-a4b-it:free` with `$0` `openrouter/free` fallback, `MEMORA_ALLOW_PAID_AI=false`), and optional local Ollama (`qwen2.5:3b`) inference for development. Four specialized agents classify issues, retrieve approved memories, generate validated solutions when needed, verify provenance, and require human reviewer approval before new knowledge is stored.
 
 ---
 
@@ -17,7 +19,7 @@ Traditional IT helpdesks and generic AI chatbots suffer from three major limitat
 
 ## 3. Proposed Solution & Innovation
 
-MEMORA AI combines a coordinated multi-agent Python backend, three-tier verified memory retrieval, local open-source LLM inference (`Ollama`), role-based human review, and non-destructive memory auditing:
+MEMORA AI combines a coordinated multi-agent Python backend, three-tier verified memory retrieval, laptop-independent free-tier Cloud AI (`OpenRouter`) or optional local `Ollama`, role-based human review, and non-destructive memory auditing:
 - **Every approved solution becomes reusable intelligence for future tickets.**
 - **AI-generated solutions are never auto-trusted** (`VerificationAgent` enforces `needs_human_review` for all LLM/fallback outputs and uncalibrated lexical rank matches).
 - **Cloud-resilient lexical intelligence:** Even when vector embeddings are disabled (`MEMORA_EMBEDDINGS_ENABLED=false`), exact repeated tickets reuse verified solutions while strict lexical guards prevent confusing distinct error codes, ports, commands, flags, or negations.
@@ -222,7 +224,9 @@ See [README.md](../README.md) for exact Windows setup, migration, backup, and re
   - API integration & duplicate-memory checks (`test_api_integration.py`, `test_duplicate_memory.py`): **14 passed** in prior security/integration batch (`37 passed` total with `test_security_audit.py` and `test_meko_*`).
   - Opt-in native PostgreSQL full-text search & outbox worker concurrency (`memora_text_search_test`): **8 passed** (`7` in `test_text_memory_postgres.py` + `1` in `test_meko_reconciliation.py`).
   - Frontend (`frontend/`): `oxlint` (**0 warnings, 0 errors**), `node --test tests/*.test.mjs` (**17 passed, 0 failed**), `vite build` (**succeeded**, 733ms).
-  - Unverified/skipped in this run: `test_postgres_bootstrap_concurrency.py` skipped (requires empty `memora_ai_test`); single-process full `pytest backend/tests` stalled on `test_api_integration.py::test_rbac_and_backend_verification_enforcement` when `backend/.env` left live `MEKO_ENABLED=true` active during `TestClient` lifespan/network calls.
+  - **OpenRouter Cloud AI & regression verification (`2026-12-25`):**
+    - `test_cloud_ai_openrouter.py`, `test_ollama_integration.py`, `test_security_audit.py`, `test_e2e_workflows.py` (`MEKO_ENABLED=false`): **37 passed, 0 failed, 0 warnings**.
+    - Frontend (`oxlint` 0 warnings/errors, `node --test` **17 passed**, `vite build` succeeded in `860ms`).
 
 ### Retrieval & Classification Benchmark (`experiments/evaluate_pipeline.py`)
 The recorded prior run used the then-current `dataset/it_helpdesk_eval.json` (**10 verified college IT memories, 24 labelled evaluation tickets: 15 positive paraphrase matches, 9 novel negatives**) using real `sentence-transformers/all-MiniLM-L6-v2` embeddings at retrieval threshold `0.75`:

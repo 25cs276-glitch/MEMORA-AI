@@ -188,12 +188,20 @@ export default function SettingsPage({ currentUser, onLogout }) {
             </div>
             <span
               className={`status-badge ${
-                config.ollama?.reachable
+                (config.ai_provider?.reachable ?? config.ollama?.reachable)
                   ? "status-resolved"
                   : "status-needs_human_review"
               }`}
             >
-              Ollama: {config.ollama?.reachable ? "Online" : "Offline"}
+              {config.ai_provider?.provider === "openrouter"
+                ? `OpenRouter (Free): ${config.ai_provider.reachable ? "Online" : "Offline"}`
+                : config.ai_provider?.provider === "none"
+                  ? "Cloud AI: Disabled"
+                  : `Ollama: ${
+                      (config.ai_provider?.reachable ?? config.ollama?.reachable)
+                        ? "Online"
+                        : "Offline"
+                    }`}
             </span>
           </div>
 
@@ -207,11 +215,21 @@ export default function SettingsPage({ currentUser, onLogout }) {
               </strong>
             </div>
             <div>
+              <span>AI Provider</span>
+              <strong>
+                {config.ai_provider?.provider === "openrouter"
+                  ? `OpenRouter Cloud (${config.ai_provider?.free_only ? "Free-Only" : "Standard"})`
+                  : config.ai_provider?.provider === "ollama"
+                    ? "Ollama (Local/Tunnel)"
+                    : "Disabled (Memory & Human Review)"}
+              </strong>
+            </div>
+            <div>
               <span>Generation Model</span>
               <strong>
-                {config.generation_model}{" "}
-                {config.ollama?.reachable
-                  ? config.ollama?.model_available
+                {config.generation_model || "None"}{" "}
+                {(config.ai_provider?.reachable ?? config.ollama?.reachable)
+                  ? (config.ai_provider?.model_available ?? config.ollama?.model_available)
                     ? "(Ready)"
                     : "(Model Missing)"
                   : ""}
